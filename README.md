@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/social-preview.png" alt="Bleeding Frog — Headless Site Intelligence Engine for AI Agents & CI, written in Blood 0.0.26" width="100%">
+<img src="https://github.com/DreamwareDevelopment/BleedingFrog/releases/download/v0.1.0/bleedingfrog-hero.png" alt="Bleeding Frog — Headless Site Intelligence Engine for AI Agents & CI, written in Blood 0.0.26" width="100%">
 
 <p>
   <strong>The headless Site Intelligence Engine &amp; "Screaming Frog for AI Agents and CI"</strong><br>
