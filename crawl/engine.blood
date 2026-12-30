@@ -18,12 +18,24 @@ priv struct PreparedLink {
     scope_allowed: bool
 }
 
+/// Count UTF-8 Unicode scalar values (code points) in `s`.
+pub fn utf8_char_count(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            n += 1
+        }
+    }
+    n
+}
+
 priv struct CrawlPoolState {
     frontier: Vec<FrontierItem>
     front_idx: u64
     in_flight: u64
     claimed: u64
     wave_cap: u64
+    deadline_ns: u64 = 0
     spill_frontier_ram_cap: u64
     next_id: i64
     limiter: Option<ratelimit.Limiter>
@@ -86,6 +98,9 @@ priv fn crawl_worker_loop(
         let now_ns = std.sys.Clock.now()
         let action = std.sync.Shared.with_mutex<CrawlPoolState, PopAction>(pool, { mut st =>
             if st.claimed >= st.wave_cap {
+                return PopAction.Done
+            }
+            if st.deadline_ns > 0 && now_ns >= st.deadline_ns {
                 return PopAction.Done
             }
             if st.front_idx < st.frontier.len() {
@@ -236,11 +251,11 @@ priv fn crawl_worker_loop(
                     has_nofollow_directive(landed.x_robots_tag)
 
                 let title_len: Option<i64> = match extracted.title {
-                    .Some(t) => .Some(t.len().to_i64()),
+                    .Some(t) => .Some(utf8_char_count(t)),
                     .None => .None,
                 }
                 let desc_len: Option<i64> = match extracted.description {
-                    .Some(d) => .Some(d.len().to_i64()),
+                    .Some(d) => .Some(utf8_char_count(d)),
                     .None => .None,
                 }
                 let text_ratio_bps: i64 = if html_bytes > 0 {
@@ -971,12 +986,19 @@ pub fn run_crawl(config: CrawlConfig) -> CrawlSnapshot needs { http.Client, Brow
 
     let limiter_opt = build_host_limiter(effective_delay_ms)
 
+    let wall_deadline_ns: u64 = if config.max_wall_ms > 0 {
+        std.sys.Clock.now() + config.max_wall_ms * 1_000_000
+    } else {
+        0
+    }
+
     let pool_state = CrawlPoolState {
         frontier,
         front_idx: 0,
         in_flight: 0,
         claimed: init_claimed,
         wave_cap: config.max_pages,
+        deadline_ns: wall_deadline_ns,
         spill_frontier_ram_cap: 0,
         next_id: init_next_id,
         limiter: limiter_opt,
@@ -1311,12 +1333,19 @@ priv fn run_crawl_to_db_into(
     let ram_cap = if config.batch_flush_pages < 64 { config.batch_flush_pages * 2 } else { FRONTIER_RAM_CAP }
     let worker_count = if config.concurrency > 32 { 32 } else if config.concurrency == 0 { 1 } else { config.concurrency }
 
+    let wall_deadline_ns: u64 = if config.max_wall_ms > 0 {
+        std.sys.Clock.now() + config.max_wall_ms * 1_000_000
+    } else {
+        0
+    }
+
     let state = CrawlPoolState {
         frontier,
         front_idx: 0,
         in_flight: 0,
         claimed: init_claimed,
         wave_cap: init_claimed,
+        deadline_ns: wall_deadline_ns,
         spill_frontier_ram_cap: ram_cap,
         next_id: init_next_id,
         limiter: limiter_opt,
@@ -1341,6 +1370,7 @@ priv fn run_crawl_to_db_into(
     let total_crawled = init_claimed
     loop {
         if state.claimed >= config.max_pages { break }
+        if wall_deadline_ns > 0 && std.sys.Clock.now() >= wall_deadline_ns { break }
         // Refill RAM frontier ring from disk-backed frontier_queue when empty
         if state.front_idx >= state.frontier.len() {
             state.frontier.clear()

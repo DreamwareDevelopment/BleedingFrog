@@ -37,6 +37,8 @@ pub struct BrowserRenderOptions {
     pub allow_http: bool = false
     pub allow_private_ips: bool = false
     pub auth_origin: Option<str> = .None
+    pub same_site_host: Option<str> = .None
+    pub allow_subdomains: bool = false
 }
 
 /// Result returned by a single [[Browser.render]] invocation.
@@ -200,7 +202,7 @@ pub fn fetch_via_blood_browser(
     temp_dir: str,
     url: str,
     options: BrowserRenderOptions,
-) -> BrowserFetchResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random } {
+) -> BrowserFetchResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let t0 = std.sys.Clock.now()
 
     if check_url_network_policy(url, NetworkPolicy { allow_http: options.allow_http, allow_private_ips: options.allow_private_ips, strict_dns: true }) is .Some(reason) {
@@ -331,25 +333,60 @@ pub fn fetch_via_blood_browser(
         }
     }
 
-    if options.proxy is .Some(px) {
-        if !px.is_empty() && !contains_ctl_or_crlf(px) {
+    let has_user_proxy = match options.proxy {
+        .Some(px) => !px.is_empty() && !contains_ctl_or_crlf(px),
+        .None => false,
+    }
+    if has_user_proxy {
+        if options.proxy is .Some(px) {
             cmd.args.push("--proxy=$px")
         }
-    }
-    if options.no_proxy is .Some(np) {
-        if !np.is_empty() && !contains_ctl_or_crlf(np) {
-            cmd.args.push("--no-proxy=$np")
+        if options.no_proxy is .Some(np) {
+            if !np.is_empty() && !contains_ctl_or_crlf(np) {
+                cmd.args.push("--no-proxy=$np")
+            }
         }
+        cmd.args.push("--")
+        cmd.args.push(url.clone())
+        cmd.timeout_ns = (options.timeout_ms + 5_000) * 1_000_000
+        return run_browser_command(cmd, options.collect_vitals, t0)
     }
+
+    if !options.allow_private_ips {
+        let pin_policy = PinProxyPolicy {
+            allow_http: options.allow_http,
+            allow_private_ips: false,
+            same_site_host: options.same_site_host.clone(),
+            allow_subdomains: options.allow_subdomains,
+            timeout_ms: options.timeout_ms,
+        }
+        return run_browser_with_pinning_proxy(
+            pin_policy,
+            bin,
+            cmd.args,
+            url,
+            (options.timeout_ms + 5_000) * 1_000_000,
+            options.collect_vitals,
+            t0,
+        )
+    }
+
     cmd.args.push("--")
     cmd.args.push(url.clone())
     cmd.timeout_ns = (options.timeout_ms + 5_000) * 1_000_000
+    run_browser_command(cmd, options.collect_vitals, t0)
+}
 
+priv fn run_browser_command(
+    cmd: std.sys.Command,
+    collect_vitals: bool,
+    t0: u64,
+) -> BrowserFetchResult needs { std.sys.Process, std.sys.Clock } {
     let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
     match res {
         .Some(out) => {
-            if options.collect_vitals {
+            if collect_vitals {
                 parse_browser_render_json(out.stdout, elapsed_ms)
             } else {
                 BrowserFetchResult {
@@ -370,7 +407,7 @@ pub fn fetch_via_blood_browser(
 }
 
 /// Production thread-safe [[Browser]] layer backed by a pre-resolved `blood-browser` binary path.
-pub layer Browser.Live(bin: Option<str>, temp_dir: str): Browser needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random } {
+pub layer Browser.Live(bin: Option<str>, temp_dir: str): Browser needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     fn is_available() -> bool {
         bin is .Some(_)
     }

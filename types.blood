@@ -6,7 +6,7 @@ namespace bleedingfrog
 pub const SCHEMA_VERSION: str = "1"
 
 /// Semantic version of the `bleedingfrog` binary and MCP server.
-pub const TOOL_VERSION: str = "0.1.0"
+pub const TOOL_VERSION: str = "0.1.1"
 
 /// Deterministic process exit codes emitted by the CLI.
 @derive(Copy, std.Eq, std.Show)

@@ -37,6 +37,14 @@ priv fn cmd_crawl(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, st
                 Error { message, .. } => { std.sys.Stdio.eprintln(message); return ExitCode.Usage }
             }
             i += 2
+        } else if a == "--max-wall-ms" && i + 1 < args.len {
+            config.max_wall_ms = parse_u64_flag(a, args[i + 1]) catch {
+                Error { message, .. } => { std.sys.Stdio.eprintln(message); return ExitCode.Usage }
+            }
+            i += 2
+        } else if a == "--same-site-only" {
+            config.same_site_only = true
+            i += 1
         } else if (a == "-j" || a == "--concurrency") && i + 1 < args.len {
             let v = parse_u64_flag(a, args[i + 1]) catch {
                 Error { message, .. } => { std.sys.Stdio.eprintln(message); return ExitCode.Usage }

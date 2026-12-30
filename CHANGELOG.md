@@ -4,6 +4,16 @@ All notable changes to Bleeding Frog are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (pre-1.0: minor or patch releases may still evolve CLI flags, MCP schemas, and SQLite tables before `1.0.0`).
 
+## [0.1.1] - 2026-12-30
+
+### Added
+- **IP-Pinned Loopback Fallback Proxy (`crawl/pin_proxy.blood`):** Whenever `blood-browser` runs without an explicit user `--proxy` (and `--allow-private-ips` is off), Bleeding Frog spins up a pure-Blood ephemeral `127.0.0.1:<port>` HTTP `CONNECT` proxy that resolves DNS once, blocks reserved local hostnames, RFC 6890 IPv4, IPv6 loopback/ULA (`fc00::/7`, e.g. `fdaa::`), link-local (`fe80::/10`), and IPv4-mapped IPv6 (`::ffff:...`), and dials directly by vetted IP literal — eliminating DNS-rebinding TOCTOU windows and private-IP redirect bypasses across `--browser-fallback`, `--js`, `--vitals`, and `--diff-js`.
+- **Strict Redirect & Wall-Clock Controls:** Added `--same-site-only` (refuses off-site redirect hops and off-site `blood-browser` tunnels) and `--max-wall-ms <MS>` (hard wall-clock deadline that flushes remaining `frontier_queue` cleanly for `--resume`).
+- **Linux arm64 Release Asset:** Added `build-linux-arm64` job (`ubuntu-24.04-arm`, SHA-256-verified Blood `0.0.26` arm64 toolchain) to `.github/workflows/release.yml`.
+
+### Fixed
+- **Unicode Character Counts for `title_len` / `desc_len`:** `pages.title_len` and `pages.desc_len` now count UTF-8 Unicode scalar values instead of raw UTF-8 bytes (fixing off-by-1/2 lengths on multibyte punctuation like middots `·` and dashes `–`/`—`).
+
 ## [0.1.0] - 2026-12-30
 
 ### Added
