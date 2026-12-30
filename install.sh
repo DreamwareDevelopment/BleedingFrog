@@ -12,8 +12,8 @@ usage() {
 Usage: install.sh [OPTIONS]
 
 Installs the 'bleedingfrog' binary into <prefix>/bin (default: ~/.local/bin).
-When piped via 'curl ... | sh', downloads the SHA-256 verified prebuilt release
-archive for your platform (macOS arm64, Linux x86_64, Linux arm64).
+When run standalone outside a source checkout, downloads the SHA-256 verified
+prebuilt release archive for your platform (macOS arm64, Linux x86_64, Linux arm64).
 When run from a local source checkout, builds from source with Blood 0.0.26+.
 
 Options:
