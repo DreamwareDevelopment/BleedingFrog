@@ -1,3 +1,6 @@
+# Blood toolchain local cache / store
+.blood/
+
 # Built binaries
 /bleedingfrog
 /target/

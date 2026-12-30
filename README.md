@@ -1,10 +1,108 @@
-# Bleeding Frog (`bleedingfrog`)
+<div align="center">
 
-**The headless Site Intelligence Engine & "Screaming Frog for AI Agents and CI"** — an **8.2 MB**, zero-GC, single-binary site crawler, SEO + GEO (AI-search) + Security + Performance + Core Web Vitals auditor, link-graph engine, root-cause triage engine, and 12-tool stdio MCP server written in **Blood** (`0.0.26`).
+<img src="docs/assets/social-preview.png" alt="Bleeding Frog — Headless Site Intelligence Engine for AI Agents & CI, written in Blood 0.0.26" width="100%">
+
+<p>
+  <strong>The headless Site Intelligence Engine &amp; "Screaming Frog for AI Agents and CI"</strong><br>
+  An <strong>8.2 MB</strong>, zero-GC, zero-<code>unsafe</code>, zero-C-FFI site crawler, 58-rule SEO + GEO + Security + Performance + CWV auditor, link-graph triage engine, and 12-tool stdio MCP server written in <a href="https://github.com/anomalyco/blood"><strong>Blood</strong></a> (<code>0.0.26</code>).
+</p>
+
+<p>
+  <a href="https://github.com/DreamwareDevelopment/BleedingFrog/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/DreamwareDevelopment/BleedingFrog/ci.yml?branch=main&style=flat-square&label=CI&color=dc1d34" alt="CI status"></a>
+  <a href="https://github.com/DreamwareDevelopment/BleedingFrog/actions/workflows/blood-scan.yml"><img src="https://img.shields.io/github/actions/workflow/status/DreamwareDevelopment/BleedingFrog/blood-scan.yml?branch=main&style=flat-square&label=Blood%20Scan&color=dc1d34" alt="HOL Blood Scan"></a>
+  <a href="https://github.com/DreamwareDevelopment/BleedingFrog/releases/latest"><img src="https://img.shields.io/github/v/release/DreamwareDevelopment/BleedingFrog?style=flat-square&color=dc1d34&label=release" alt="Latest release"></a>
+  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26"><img src="https://img.shields.io/badge/Blood-0.0.26-dc1d34?style=flat-square" alt="Blood 0.0.26"></a>
+  <img src="https://img.shields.io/badge/binary-8.2_MB-18181b?style=flat-square" alt="8.2 MB single binary">
+  <img src="https://img.shields.io/badge/safety-0_unsafe_%C2%B7_0_C_FFI-18181b?style=flat-square" alt="Zero unsafe, zero C FFI">
+  <img src="https://img.shields.io/badge/MCP-12_tools-18181b?style=flat-square" alt="12 MCP tools">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="MIT License"></a>
+</p>
+
+<p>
+  <a href="#install"><strong>Install</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#why-bleeding-frog">Why Bleeding Frog</a>
+  &nbsp;·&nbsp;
+  <a href="#verified-benchmarks-v010-macos-arm64-blood-0026">Benchmarks</a>
+  &nbsp;·&nbsp;
+  <a href="#quick-start-all-15-cli-commands">Quick Start</a>
+  &nbsp;·&nbsp;
+  <a href="#mcp-client-configuration-bleedingfrog-mcp">MCP Server</a>
+  &nbsp;·&nbsp;
+  <a href="SKILL.md">Agent Skill</a>
+  &nbsp;·&nbsp;
+  <a href="SECURITY.md">Security</a>
+</p>
+
+<br>
+
+<img src="docs/assets/demo-terminal.svg" alt="Bleeding Frog terminal demo: 2,500 pages in 5.41s, 46.8x triage noise reduction, blood-lang.org Grade A (93/100)" width="880">
+
+</div>
+
+<br>
+
+> [!WARNING]
+> **Early open-source release (`v0.1.0`, MIT) built on Blood `0.0.26` (pre-alpha).**
+> CLI flags, MCP schemas, and SQLite tables may evolve before `1.0`. Blood's `pkg/http` and `pkg/tls` are pre-alpha and unaudited—intended for public sites, staging previews, and authorized read-only audits (see [`SECURITY.md`](SECURITY.md)). Not affiliated with Screaming Frog Ltd.
+
+> [!TIP]
+> **Using an AI coding agent?** Point Claude Code, Codex, OpenCode, Cursor, or Antigravity straight at [`SKILL.md`](SKILL.md) (`Read https://raw.githubusercontent.com/DreamwareDevelopment/BleedingFrog/main/SKILL.md`), or wire `bleedingfrog mcp` directly into your MCP config.
+
+---
 
 No GUI, no JVM, no Chromium bloat, no `unsafe`, no C FFI. Crawls **2,500 live HTTPS pages and 387,570 link edges in 5.41 seconds (461 pages/s) under 236 MB RAM** into a portable streaming WAL SQLite 3 (`.db`) snapshot (`pkg/bsqlite`), collapses **12,607 raw issues into 269 PageRank × traffic-weighted root-cause fixes in 130 ms (46.8× noise reduction)**, grades your site across 5 axes (0–100 + p50/p95/p99 latency), enriches snapshots with **PageSpeed Insights / CrUX CWV, GSC, GA4, and Ahrefs** (live API or zero-OAuth CSV), supports **RFC 6265 cookies, authenticated sessions, and fail-closed HTTP/HTTPS/SOCKS5 proxies**, emits **SARIF 2.1.0**, **XML sitemaps**, **`llms.txt`**, **RFC 4180 CSV/JSONL**, and **executive Markdown + Mermaid reports**, and integrates seamlessly with `blood-browser` for **SPA JS rendering, local lab Web Vitals (`--vitals`), SSR-vs-CSR diffing, and automatic TLS 1.2 fallback**.
 
-> *Early open-source release (`v0.1.0`, MIT) built on Blood `0.0.26` (pre-alpha). CLI flags, MCP schemas, and SQLite tables may still evolve before `1.0`. Not affiliated with Screaming Frog Ltd.*
+---
+
+## Install
+
+### 1-Line Prebuilt Binary (macOS arm64 · Linux x86_64 · Linux arm64)
+
+Downloads the latest GitHub Release archive, verifies its SHA-256 checksum fail-closed, and installs `bleedingfrog` into `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/DreamwareDevelopment/BleedingFrog/main/install.sh | sh
+```
+
+Or download an archive directly from [GitHub Releases](https://github.com/DreamwareDevelopment/BleedingFrog/releases/latest) (verified against `.sha256` checksums).
+
+### Build from Source (Blood `0.0.26`)
+
+Requires **Blood `0.0.26`** (`https://blood-lang.org`):
+
+```sh
+git clone https://github.com/DreamwareDevelopment/BleedingFrog.git
+cd BleedingFrog
+./install.sh                    # checks, lints, builds --release & installs to ~/.local/bin/bleedingfrog
+```
+
+Manual verification commands:
+
+```sh
+blood check && blood lint       # ok: check | ok: 0 lint findings (lexicon: true)
+blood lint --dead --entry bleedingfrog.main --entry bleedingfrog.bench_html_extract --entry bleedingfrog.bench_html_css_selectors --entry bleedingfrog.bench_simhash64 --entry bleedingfrog.bench_url_normalize --entry bleedingfrog.bench_robots_match --entry bleedingfrog.bench_url_fingerprint_128 --entry bleedingfrog.bench_csr_pagerank
+blood test --show-output        # 79 deterministic offline tests (incl. security, pkg/verify properties & streaming parity)
+blood test --guard              # runtime invariant checks
+blood test --release --asan     # AddressSanitizer on -O3
+blood bench --samples 10        # 7 core kernel microbenchmarks
+blood build --release bleedingfrog.main -o ./bleedingfrog
+```
+
+---
+
+## Why Bleeding Frog?
+
+| Capability | **Bleeding Frog (`v0.1.0`)** | Screaming Frog SEO Spider | DIY Python / Playwright Scripts |
+|---|---|---|---|
+| **Runtime & footprint** | **8.2 MB** single native Blood binary (zero GC, zero `unsafe`, zero C FFI) | ~500+ MB JVM desktop app + multi-GB RAM | Python venv + 300–600 MB headless Chromium |
+| **Throughput & memory** | **461 pages/s** (`2,500` pages + `387k` edges in `5.41 s`, `236 MB` RAM) | GUI-bound; requires DB storage mode + high RAM for large crawls | Slow per-tab overhead; fragile concurrency |
+| **Output & queryability** | Portable **WAL SQLite 3 (`.db`)** + direct SQL + CSV/JSONL + SARIF + Mermaid | Proprietary `.seospider` project + manual CSV exports | Ad-hoc JSON/CSV dumps |
+| **AI-agent integration** | Built-in **12-tool confined stdio MCP server** + `--no-page-text` hygiene + `SKILL.md` | Desktop GUI (no native MCP) | Custom glue per agent |
+| **Root-cause triage** | **46.8× compression** (`12,607 → 269` PageRank × traffic-weighted fix clusters in `130 ms`) | Flat issue tables | Manual post-processing |
+| **GEO / AI-search checks** | Native AI-bot matrix (`GPTBot`, `ClaudeBot`, `PerplexityBot`, `OAI-SearchBot`), `llms.txt` validator & generator, JSON-LD & token estimates | Limited / manual custom extraction | Must build from scratch |
+| **CI regression gates** | `diff --fail-on-regression` + **SARIF 2.1.0** for GitHub Code Scanning | Paid CLI license | Custom assertions |
+| **License** | **MIT** (free, open-source) | Free up to 500 URLs; paid annual license | Varies |
 
 ---
 
@@ -81,7 +179,7 @@ Raw crawlers dump 12,000 rows of noise and leave you to figure out what matters.
    - `bleedingfrog llms-txt <DB>` — synthesizes a ready-to-publish [`llmstxt.org`](https://llmstxt.org) `/llms.txt` grouped by section and ordered by PageRank.
    - `bleedingfrog issues <DB> --format sarif` — emits valid **SARIF 2.1.0** for GitHub Code Scanning & CI annotations.
 7. **Resumable, Polite, Production-Grade Crawling:**
-   - `--resume <OLD.db>` continues any truncated/interrupted crawl cleanly from the persisted `frontier_queue` table.
+   - `--resume <OLD.db>` continues any truncated/interrupted crawl cleanly from the persisted `frontier_queue` table (including atomic in-place `--resume ./site.db -o ./site.db`).
    - Adaptive transient retries (`--retries N`) on `429 / 502 / 503 / 504` and timeouts, honoring numeric `Retry-After` headers.
    - `--include <REGEX>` and `--exclude <REGEX>` URL scoping, `--select <NAME=CSS>` streaming CSS selector extraction (supporting `tag`, `.class`, `#id`, `[attr=val]`, `>`, descendant, and `::attr(name)`), `--grep`, `--grep-missing`, `--extract`, List Mode (`--urls-file` / `--url`), repeatable `-H` headers, and fail-closed RFC 6890 SSRF + cleartext blocking.
 8. **58 Deterministic SEO + GEO + Security + Performance + CWV Audit Rules** (55 crawl + 3 CrUX enrichment):
@@ -106,24 +204,6 @@ Compressed 12607 raw issues -> 269 root-cause clusters (46.8x noise reduction)
     Fix: Add a 301 redirect or update links targeting 'https://docs.python.org/3.16/whatsnew/changelog.html' (fixes 24 broken internal link(s)).
 #2 [impact=64/100 | error] graph.broken_internal_link @ https://docs.python.org/3/whatsnew/changelog.html (23 issues, 23p, 132bp PR)
     Fix: Add a 301 redirect or update links targeting 'https://docs.python.org/3/whatsnew/changelog.html' (fixes 23 broken internal link(s)).
-```
-
----
-
-## Install & Build
-
-Requires **Blood `0.0.26`** (`https://blood-lang.org`):
-
-```sh
-./install.sh                    # builds release binary & installs to ~/.local/bin/bleedingfrog
-# or manually:
-blood check && blood lint       # ok: check | ok: 0 lint findings (lexicon: true)
-blood lint --dead --entry bleedingfrog.main --entry bleedingfrog.bench_html_extract --entry bleedingfrog.bench_html_css_selectors --entry bleedingfrog.bench_simhash64 --entry bleedingfrog.bench_url_normalize --entry bleedingfrog.bench_robots_match --entry bleedingfrog.bench_url_fingerprint_128 --entry bleedingfrog.bench_csr_pagerank
-blood test --show-output        # 79 deterministic offline tests (incl. security, pkg/verify properties & streaming parity)
-blood test --guard              # runtime invariant checks
-blood test --release --asan     # AddressSanitizer on -O3
-blood bench --samples 10        # 7 core kernel microbenchmarks
-blood build --release bleedingfrog.main -o ./bleedingfrog
 ```
 
 ---
@@ -205,11 +285,13 @@ Exposes **12 MCP tools**: `bleedingfrog_crawl`, `bleedingfrog_enrich`, `bleeding
 ## Pre-Alpha TLS & Security Model
 
 - **Origin-scoped auth & fail-closed proxies:** `--bearer`, `--basic-auth`, and sensitive `-H` headers (`Authorization`, `Cookie`, `X-Api-Key`) are attached **only** to requests matching the exact authenticated seed origin—never leaked to `--check-external`, off-origin `--check-images`, `/llms.txt` probes, off-origin sitemaps, cross-origin redirects, or HTTPS→HTTP downgrades. Pass credentials via `BLEEDINGFROG_BEARER_TOKEN`, `BLEEDINGFROG_BASIC_AUTH`, or `BLEEDINGFROG_PROXY` to avoid shell history / `ps` `argv` exposure; `--cookie-jar` is written atomically with mode `0600`.
-- **Confined MCP server (`bleedingfrog mcp`):** Confines all MCP paths to `--mcp-root` (default: current directory), refuses overwriting non-SQLite files, restricts `bleedingfrog_query` to verified Bleeding Frog snapshots with row/byte bounds, neutralizes spreadsheet formulas in CSV exports, and disables `cookie_file`, `allow_private_ips`, `allow_http`, `proxy`, and `blood-browser` modes by default unless explicitly unlocked on `bleedingfrog mcp`.
+- **Confined MCP server (`bleedingfrog mcp`):** Confines all paths to `--mcp-root` (default: current directory), refuses overwriting non-SQLite files, restricts `bleedingfrog_query` to verified Bleeding Frog snapshots with row/byte bounds, neutralizes spreadsheet formulas in CSV exports, and disables `cookie_file`, `allow_private_ips`, `allow_http`, `proxy`, and `blood-browser` modes by default unless explicitly unlocked on `bleedingfrog mcp`.
 - **Pre-alpha TLS caveat:** Bleeding Frog uses Blood's first-party `pkg/http` and `pkg/tls` (currently **pre-alpha, unaudited, and TLS 1.3-only**). Use Bleeding Frog for public sites, staging previews, and authorized read-only audits; avoid passing high-privilege production user credentials or long-lived OAuth tokens (`GSC_ACCESS_TOKEN`, `GA4_ACCESS_TOKEN`, `AHREFS_API_KEY`) outside authorized security boundaries. Store snapshots and cookie jars in private (`0700`) directories rather than shared `/tmp`. See [`SECURITY.md`](SECURITY.md) for the full security policy and vulnerability reporting instructions.
 
 ---
 
-## License
+## Contributing & License
+
+Contributions are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CHANGELOG.md`](CHANGELOG.md).
 
 MIT — see [`LICENSE`](LICENSE).
