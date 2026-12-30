@@ -1,0 +1,122 @@
+/// Statistical microbenchmarks runnable via `blood bench` over Bleeding Frog's hottest pure kernels.
+namespace bleedingfrog
+
+priv fn sample_html_document() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_str("""
+    <!doctype html><html lang="en"><head>
+      <title>Bleeding Frog Benchmark Document &amp; Performance Test</title>
+      <meta name="description" content="Single-pass streaming HTML5 extractor benchmark payload.">
+      <meta property="og:title" content="Bleeding Frog Bench">
+      <meta property="og:image" content="https://bench.test/og.png">
+      <meta name="twitter:card" content="summary_large_image">
+      <link rel="canonical" href="https://bench.test/docs/guide">
+      <script type="application/ld+json">{"@type":"Article","headline":"Bench","author":"Team","datePublished":"2026-12-29"}</script>
+    </head><body><main id="content"><article class="card"><h1>Streaming HTML5 Tokenizer</h1>
+    """)
+    for i in 0..30 {
+        out.push_str("<h2>Section $i</h2><p>High-throughput crawling and zero-GC extraction enable rapid site intelligence audits across thousands of pages $i.</p>")
+        out.push_str("<a href=\"/docs/page-$i?utm_source=nav\">Documentation Page $i</a>")
+        out.push_str("<img src=\"/img/fig-$i.png\" alt=\"Figure $i\" width=\"640\" height=\"360\">")
+    }
+    out.push_str("<span class=\"price\">$$99.00</span></article></main></body></html>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Benchmark single-pass HTML5 extraction (entities, links, headings, Schema.org, SimHash, readability).
+pub fn bench_html_extract(mut b: std.perf.Bencher) -> u64 {
+    let doc = sample_html_document()
+    let acc: u64 = 0
+    while b.step() {
+        let p = extract_html(doc.view_of())
+        acc = acc.wrapping_add(p.word_count + p.links.len() + p.simhash64)
+    }
+    acc
+}
+
+/// Benchmark streaming CSS selector evaluation (`--select`) layered onto HTML5 extraction.
+pub fn bench_html_css_selectors(mut b: std.perf.Bencher) -> u64 {
+    let doc = sample_html_document()
+    let rules: Vec<CssSelectorRule> = [
+        CssSelectorRule { name: "price", raw_selector: "#content article.card span.price" },
+        CssSelectorRule { name: "h1", raw_selector: "article > h1" },
+        CssSelectorRule { name: "img", raw_selector: "article img::attr(src)" },
+    ]
+    let acc: u64 = 0
+    while b.step() {
+        let p = extract_html_with_selectors(doc.view_of(), rules.view_of())
+        acc = acc.wrapping_add(p.selector_hits.len() + p.word_count)
+    }
+    acc
+}
+
+/// Benchmark 64-bit 3-shingle SimHash fingerprinting with stack-allocated accumulator.
+pub fn bench_simhash64(mut b: std.perf.Bencher) -> u64 {
+    let words: Vec<str> = []
+    for i in 0..250 {
+        words.push("token$i")
+    }
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(compute_simhash64(words.view_of()))
+    }
+    acc
+}
+
+/// Benchmark URL normalization with tracking-parameter stripping and scheme/host folding.
+pub fn bench_url_normalize(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        if normalize_url("HTTPS://Docs.Python.ORG:443/3/library/os.html?utm_source=x&ref=nav&id=42#top", .Tracking) is .Some(u) {
+            acc = acc.wrapping_add(u.len())
+        }
+    }
+    acc
+}
+
+/// Benchmark RFC 9309 robots.txt rule matching across AI crawler user-agents.
+pub fn bench_robots_match(mut b: std.perf.Bencher) -> u64 {
+    let doc = parse_robots("""
+    User-agent: *
+    Disallow: /admin/
+    Disallow: /private/*.json$
+    Allow: /admin/status
+    User-agent: GPTBot
+    Disallow: /internal/
+    """)
+    let acc: u64 = 0
+    while b.step() {
+        if robots_is_allowed(doc, "BleedingFrog", "/admin/status") { acc = acc.wrapping_add(1) }
+        if !robots_is_allowed(doc, "GPTBot", "/internal/secret") { acc = acc.wrapping_add(1) }
+    }
+    acc
+}
+
+/// Benchmark 128-bit URL fingerprinting powering Bleeding Frog's compact enterprise seen-set.
+pub fn bench_url_fingerprint_128(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let fp = fingerprint_url_128("https://docs.python.org/3/library/asyncio-task.html?id=42")
+        acc = acc.wrapping_add(fp.hi ^ fp.lo)
+    }
+    acc
+}
+
+/// Benchmark 20-iteration PageRank over a 1,000-node / 4,000-edge packed `u32` CSR graph.
+pub fn bench_csr_pagerank(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 1_000
+    let edges: Vec<(u32, u32)> = []
+    for i in 0u64..n {
+        edges.push((i.to_u32(), ((i + 1) % n).to_u32()))
+        edges.push((i.to_u32(), ((i + 7) % n).to_u32()))
+        edges.push((i.to_u32(), ((i + 31) % n).to_u32()))
+        edges.push((i.to_u32(), 0u32))
+    }
+    let csr = build_csr_graph(n, edges.view_of())
+    let acc: u64 = 0
+    while b.step() {
+        let pr = run_pagerank_csr(csr)
+        acc = acc.wrapping_add((pr[0] * 1_000_000.0).to_u64())
+    }
+    acc
+}

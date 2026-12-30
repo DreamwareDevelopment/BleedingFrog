@@ -1,0 +1,505 @@
+/// Core algebraic domain enums and serializable data records shared across
+/// parsing, crawling, SQLite storage, auditing, intelligence, MCP, and CLI layers.
+namespace bleedingfrog
+
+/// SQLite snapshot schema version written to `crawl_meta.schema_version`.
+pub const SCHEMA_VERSION: str = "1"
+
+/// Semantic version of the `bleedingfrog` binary and MCP server.
+pub const TOOL_VERSION: str = "0.1.0"
+
+/// Deterministic process exit codes emitted by the CLI.
+@derive(Copy, std.Eq, std.Show)
+pub enum ExitCode {
+    /// Clean completion with no failing CI gate.
+    Ok
+    /// `--fail-on` or `--fail-on-regression` gate tripped.
+    GateFailed
+    /// Invalid CLI arguments, flags, regex, or CSS selector.
+    Usage
+    /// Filesystem or SQLite I/O error.
+    StorageError
+    /// Policy refusal (`robots.txt`, RFC 6890 SSRF, or cleartext `http://` block).
+    PolicyBlocked
+    /// Seed URL unreachable (status 0 / transport failure).
+    Unreachable
+}
+
+/// Convert an `ExitCode` into its POSIX `u8` status byte.
+pub fn ExitCode.code(exit: ExitCode) -> u8 {
+    match exit {
+        .Ok => 0,
+        .GateFailed => 1,
+        .Usage => 2,
+        .StorageError => 3,
+        .PolicyBlocked => 4,
+        .Unreachable => 5,
+    }
+}
+
+/// Audit finding severity level.
+@derive(Copy, std.Eq, std.Show)
+pub enum Severity {
+    Error
+    Warn
+    Info
+}
+
+/// Canonical lowercase label stored in SQLite and JSON outputs.
+pub fn Severity.as_str(severity: Severity) -> str {
+    match severity {
+        .Error => "error",
+        .Warn => "warn",
+        .Info => "info",
+    }
+}
+
+/// SARIF 2.1.0 result level string (`"error" | "warning" | "note"`).
+pub fn Severity.sarif_level(severity: Severity) -> str {
+    match severity {
+        .Error => "error",
+        .Warn => "warning",
+        .Info => "note",
+    }
+}
+
+/// Parse a lowercase severity string (`"error"`, `"warn"`, `"info"`).
+pub fn Severity.from_str(raw: str) -> Option<Severity> {
+    let lo = ascii_lower(raw.trim())
+    if lo == "error" { .Some(.Error) }
+    else if lo == "warn" || lo == "warning" { .Some(.Warn) }
+    else if lo == "info" || lo == "note" { .Some(.Info) }
+    else { .None }
+}
+
+/// Base impact weight (0..100) used by the root-cause triage engine.
+pub fn Severity.triage_base(severity: Severity) -> i64 {
+    match severity {
+        .Error => 60,
+        .Warn => 32,
+        .Info => 8,
+    }
+}
+
+/// Maximum impact cap (0..100) ensuring `Error` clusters strictly outrank `Info` noise.
+pub fn Severity.triage_cap(severity: Severity) -> i64 {
+    match severity {
+        .Error => 100,
+        .Warn => 75,
+        .Info => 42,
+    }
+}
+
+/// Crawler execution mode.
+@derive(Copy, std.Eq, std.Show)
+pub enum CrawlMode {
+    /// Breadth-first link discovery starting from a seed URL and XML sitemaps.
+    Spider
+    /// Explicit URL list crawl without link spidering.
+    List
+}
+
+/// Canonical wire representation stored in `crawl_meta.mode`.
+pub fn CrawlMode.as_str(mode: CrawlMode) -> str {
+    match mode {
+        .Spider => "spider",
+        .List => "list",
+    }
+}
+
+/// Whether a discovered edge stays inside the crawl scope or leaves it.
+@derive(Copy, std.Eq, std.Show)
+pub enum LinkDirection {
+    Internal
+    External
+}
+
+/// Canonical wire representation stored in `edges.direction`.
+pub fn LinkDirection.as_str(direction: LinkDirection) -> str {
+    match direction {
+        .Internal => "internal",
+        .External => "external",
+    }
+}
+
+/// Structural classification of an edge recorded in `edges.link_type`.
+@derive(Copy, std.Eq, std.Show)
+pub enum LinkKind {
+    Anchor
+    Image
+    Canonical
+}
+
+/// Canonical wire representation stored in `edges.link_type`.
+pub fn LinkKind.as_str(kind: LinkKind) -> str {
+    match kind {
+        .Anchor => "anchor",
+        .Image => "image",
+        .Canonical => "canonical",
+    }
+}
+
+/// Fetch transport used to retrieve a page.
+@derive(Copy, std.Eq, std.Show)
+pub enum Transport {
+    Http
+    HttpProxy
+    BloodBrowser
+}
+
+/// Canonical wire representation stored in `pages.transport`.
+pub fn Transport.as_str(transport: Transport) -> str {
+    match transport {
+        .Http => "http",
+        .HttpProxy => "http-proxy",
+        .BloodBrowser => "blood-browser",
+    }
+}
+
+/// Kind of custom rule persisted in `custom_matches.kind`.
+@derive(Copy, std.Eq, std.Show)
+pub enum CustomMatchKind {
+    Grep
+    GrepMissing
+    Extract
+    Select
+}
+
+/// Canonical wire representation stored in `custom_matches.kind`.
+pub fn CustomMatchKind.as_str(kind: CustomMatchKind) -> str {
+    match kind {
+        .Grep => "grep",
+        .GrepMissing => "grep_missing",
+        .Extract => "extract",
+        .Select => "select",
+    }
+}
+
+/// Whitelisted SQLite tables supported by `bleedingfrog export`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ExportTable {
+    Pages
+    Issues
+    Edges
+    Redirects
+    Hreflangs
+    CustomMatches
+    Sitemaps
+    AiBots
+    JsDiffs
+    LlmsLinks
+    FrontierQueue
+    PageVitals
+    PageEnrichments
+}
+
+/// Parse a CLI or MCP table identifier into a typed `ExportTable`.
+pub fn ExportTable.from_str(raw: str) -> Option<ExportTable> {
+    let lo = ascii_lower(raw.trim())
+    if lo == "pages" { .Some(.Pages) }
+    else if lo == "issues" { .Some(.Issues) }
+    else if lo == "edges" { .Some(.Edges) }
+    else if lo == "redirects" { .Some(.Redirects) }
+    else if lo == "hreflangs" { .Some(.Hreflangs) }
+    else if lo == "custom_matches" || lo == "custom" { .Some(.CustomMatches) }
+    else if lo == "sitemaps" { .Some(.Sitemaps) }
+    else if lo == "ai_bots" { .Some(.AiBots) }
+    else if lo == "js_diffs" { .Some(.JsDiffs) }
+    else if lo == "llms_links" { .Some(.LlmsLinks) }
+    else if lo == "frontier_queue" { .Some(.FrontierQueue) }
+    else if lo == "page_vitals" || lo == "vitals" { .Some(.PageVitals) }
+    else if lo == "page_enrichments" || lo == "enrichments" { .Some(.PageEnrichments) }
+    else { .None }
+}
+
+/// Canonical SQL SELECT query for this export table.
+pub fn ExportTable.select_sql(table: ExportTable) -> str {
+    match table {
+        .Pages => "SELECT * FROM pages ORDER BY id ASC;",
+        .Issues => "SELECT * FROM issues ORDER BY id ASC;",
+        .Edges => "SELECT * FROM edges;",
+        .Redirects => "SELECT * FROM redirects;",
+        .Hreflangs => "SELECT * FROM hreflangs;",
+        .CustomMatches => "SELECT * FROM custom_matches;",
+        .Sitemaps => "SELECT * FROM sitemaps;",
+        .AiBots => "SELECT * FROM ai_bots;",
+        .JsDiffs => "SELECT * FROM js_diffs;",
+        .LlmsLinks => "SELECT * FROM llms_links;",
+        .FrontierQueue => "SELECT * FROM frontier_queue ORDER BY depth ASC;",
+        .PageVitals => "SELECT * FROM page_vitals ORDER BY page_id ASC;",
+        .PageEnrichments => "SELECT * FROM page_enrichments ORDER BY page_id ASC;",
+    }
+}
+
+/// Whether `col` carries untrusted third-party page prose redacted under `--no-page-text`.
+pub fn ExportTable.is_prose_column(table: ExportTable, col: str) -> bool {
+    match table {
+        .Pages => col == "title" || col == "description" || col == "og_title" || col == "h1_json" || col == "h2_json",
+        .Edges => col == "anchor_text",
+        .CustomMatches => col == "value",
+        .LlmsLinks => col == "title",
+        _ => false,
+    }
+}
+
+/// Output format supported by `bleedingfrog export`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ExportFormat {
+    Csv
+    Jsonl
+}
+
+/// Parse `"csv"` or `"jsonl"`.
+pub fn ExportFormat.from_str(raw: str) -> Option<ExportFormat> {
+    let lo = ascii_lower(raw.trim())
+    if lo == "csv" { .Some(.Csv) }
+    else if lo == "jsonl" { .Some(.Jsonl) }
+    else { .None }
+}
+
+/// Output format supported by `bleedingfrog issues`.
+@derive(Copy, std.Eq, std.Show)
+pub enum IssuesFormat {
+    Text
+    Json
+    Sarif
+}
+
+/// Parse `"text"`, `"json"`, or `"sarif"`.
+pub fn IssuesFormat.from_str(raw: str) -> Option<IssuesFormat> {
+    let lo = ascii_lower(raw.trim())
+    if lo == "text" { .Some(.Text) }
+    else if lo == "json" { .Some(.Json) }
+    else if lo == "sarif" { .Some(.Sarif) }
+    else { .None }
+}
+
+/// CI gate threshold for `--fail-on`.
+@derive(Copy, std.Eq, std.Show)
+pub enum FailOnLevel {
+    None
+    Error
+    Warn
+}
+
+/// Parse `"none"`, `"error"`, or `"warn"`.
+pub fn FailOnLevel.from_str(raw: str) -> Option<FailOnLevel> {
+    let lo = ascii_lower(raw.trim())
+    if lo == "none" { .Some(.None) }
+    else if lo == "error" { .Some(.Error) }
+    else if lo == "warn" || lo == "warning" { .Some(.Warn) }
+    else { .None }
+}
+
+/// Evaluate whether issue counts trip this CI gate.
+pub fn FailOnLevel.is_tripped(level: FailOnLevel, errors: i64, warns: i64) -> bool {
+    match level {
+        .None => false,
+        .Error => errors > 0,
+        .Warn => errors > 0 || warns > 0,
+    }
+}
+
+/// Crawled page row persisted to the SQLite `pages` table (61 columns).
+@derive(std.Eq, std.Show, std.Json)
+pub struct PageRecord {
+    pub id: i64
+    pub url: str
+    pub final_url: str
+    pub url_template: str
+    pub status: i64
+    pub fetch_error: Option<str>
+    pub transport: str
+    pub content_type: Option<str>
+    pub html_bytes: i64
+    pub fetch_ms: i64
+    pub depth: i64
+    pub in_sitemap: bool
+    pub indexable: bool
+    pub index_block_reason: Option<str>
+    pub canonical: Option<str>
+    pub canonical_mismatch: bool
+    pub meta_robots: Option<str>
+    pub x_robots_tag: Option<str>
+    pub lang: Option<str>
+    pub title: Option<str>
+    pub title_len: Option<i64>
+    pub description: Option<str>
+    pub desc_len: Option<i64>
+    pub og_title: Option<str>
+    pub og_image: Option<str>
+    pub twitter_card: Option<str>
+    pub rel_next: Option<str>
+    pub rel_prev: Option<str>
+    pub h1_count: i64
+    pub h1_json: str
+    pub h2_json: str
+    pub heading_skipped: bool
+    pub word_count: i64
+    pub text_ratio_bps: i64
+    pub readability_bps: i64
+    pub tokens_est: i64
+    pub tables_count: i64
+    pub lists_count: i64
+    pub code_blocks: i64
+    pub blockquotes_count: i64
+    pub has_time_tag: bool
+    pub img_count: i64
+    pub img_missing_alt: i64
+    pub img_missing_dims: i64
+    pub mixed_content_count: i64
+    pub form_count: i64
+    pub has_schema: bool
+    pub schema_types_json: str
+    pub schema_warnings_json: str
+    pub schema_error_count: i64
+    pub hsts: Option<str>
+    pub csp: Option<str>
+    pub xcto: Option<str>
+    pub xfo: Option<str>
+    pub referrer_policy: Option<str>
+    pub cache_control: Option<str>
+    pub ai_blocked_bots: str
+    pub exact_text_hash: i64
+    pub simhash64: i64
+    pub inbound_count: i64
+    pub outbound_count: i64
+}
+
+/// Directed link or canonical edge persisted to `edges`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct EdgeRecord {
+    pub src_id: i64
+    pub dst_url: str
+    pub dst_id: Option<i64>
+    pub direction: str
+    pub link_type: str
+    pub rel: str
+    pub anchor_text: str
+}
+
+/// Alternate language link annotation persisted to `hreflangs`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct HreflangRecord {
+    pub src_id: i64
+    pub lang: str
+    pub dst_url: str
+}
+
+/// Regex search, regex extraction, or CSS selector match persisted to `custom_matches`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CustomMatchRecord {
+    pub page_id: i64
+    pub url: str
+    pub rule_name: str
+    pub kind: str
+    pub matched: bool
+    pub value: str
+}
+
+/// Single HTTP redirect hop recorded during hop-by-hop redirect tracing.
+@derive(std.Eq, std.Show, std.Json)
+pub struct RedirectRecord {
+    pub src_url: str
+    pub hop_index: i64
+    pub hop_url: str
+    pub status: i64
+    pub location: Option<str>
+}
+
+/// Discovered XML sitemap or sitemap index status record.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SitemapRecord {
+    pub url: str
+    pub kind: str
+    pub status: i64
+    pub entry_count: i64
+    pub error: Option<str>
+}
+
+/// Static SSR vs JS-rendered DOM parity measurement produced by `--diff-js`.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct JsDiffRecord {
+    pub page_id: i64
+    pub ssr_word_count: i64
+    pub csr_word_count: i64
+    pub ssr_links: i64
+    pub csr_links: i64
+    pub title_changed: bool
+    pub canonical_changed: bool
+    pub schema_added_by_js: bool
+}
+
+/// Unvisited frontier entry persisted to `frontier_queue` to power `--resume`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct FrontierQueueRecord {
+    pub url: str
+    pub depth: i64
+    pub in_sitemap: bool
+}
+
+/// Link parsed from `/llms.txt` and verified against crawled status or `HEAD`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LlmsLinkRecord {
+    pub section: str
+    pub title: str
+    pub url: str
+    pub status: i64
+}
+
+/// Single deterministic SEO, GEO, security, performance, or custom audit finding.
+@derive(std.Eq, std.Show, std.Json)
+pub struct IssueRecord {
+    pub code: str
+    pub severity: str
+    pub page_id: Option<i64>
+    pub url: Option<str>
+    pub detail_json: str
+}
+
+/// Local lab Web Vitals captured via `blood-browser render --timings` (`--vitals`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct LabVitalsRecord {
+    pub page_id: i64
+    pub fcp_ms: Option<i64>
+    pub lcp_ms: Option<i64>
+    pub ttfb_ms: Option<i64>
+    pub tbt_ms: i64
+    pub long_task_count: i64
+    pub layout_ms: i64
+    pub script_ms: i64
+    pub render_total_ms: i64
+}
+
+/// External PageSpeed Insights / CrUX, GSC, GA4, and Ahrefs enrichment joined to a crawled page.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PageEnrichmentRecord {
+    pub page_id: i64
+    pub url: str
+    pub psi_strategy: Option<str> = .None
+    pub psi_perf_score: Option<i64> = .None
+    pub psi_seo_score: Option<i64> = .None
+    pub psi_a11y_score: Option<i64> = .None
+    pub psi_bp_score: Option<i64> = .None
+    pub crux_lcp_ms: Option<i64> = .None
+    pub crux_inp_ms: Option<i64> = .None
+    pub crux_cls_x1000: Option<i64> = .None
+    pub lab_lcp_ms: Option<i64> = .None
+    pub lab_fcp_ms: Option<i64> = .None
+    pub lab_tbt_ms: Option<i64> = .None
+    pub lab_cls_x1000: Option<i64> = .None
+    pub gsc_clicks: Option<i64> = .None
+    pub gsc_impressions: Option<i64> = .None
+    pub gsc_ctr_bp: Option<i64> = .None
+    pub gsc_position_x100: Option<i64> = .None
+    pub ga4_sessions: Option<i64> = .None
+    pub ga4_views: Option<i64> = .None
+    pub ga4_conversions: Option<i64> = .None
+    pub ga4_bounce_bp: Option<i64> = .None
+    pub ahrefs_url_rating: Option<i64> = .None
+    pub ahrefs_ref_domains: Option<i64> = .None
+    pub ahrefs_backlinks: Option<i64> = .None
+    pub ahrefs_org_traffic: Option<i64> = .None
+    pub sources_csv: str = ""
+    pub updated_at_ns: i64 = 0
+}

@@ -1,0 +1,105 @@
+/// In-process tests for the 12-tool MCP catalog, CLI flag parsers, and `dispatch_cli`
+/// exit codes & captured stdout/stderr via `std.sys.Stdio.Capture`.
+namespace bleedingfrog
+
+test "mcp: catalog registers all 12 tools with valid JSON schemas" {
+    let catalog = build_mcp_catalog_with_policy(McpSecurityPolicy {})?
+    let tools = catalog.tools()
+    assert tools.len == 12
+    let expected: Vec<str> = [
+        "bleedingfrog_crawl",
+        "bleedingfrog_enrich",
+        "bleedingfrog_triage",
+        "bleedingfrog_score",
+        "bleedingfrog_link_ops",
+        "bleedingfrog_report",
+        "bleedingfrog_issues",
+        "bleedingfrog_diff",
+        "bleedingfrog_graph",
+        "bleedingfrog_query",
+        "bleedingfrog_export",
+        "bleedingfrog_ai_access",
+    ]
+    for name in expected {
+        let found = for t in tools {
+            if t.name == name { break true }
+        } else {
+            false
+        }
+        assert found
+    }
+}
+
+test "cli: flag parsing helpers validate numbers, headers, and key=value pairs" {
+    assert parse_u64_flag("--max-pages", "250")? == 250
+    match try parse_u64_flag("--max-pages", "abc") {
+        .Err(e) => assert e.kind == .InvalidInput,
+        .Ok(_) => assert false,
+    }
+    assert parse_header_pair("Authorization: Bearer tok123") == .Some(("Authorization", "Bearer tok123"))
+    assert parse_header_pair(": no-name") is .None
+    assert parse_header_pair("no-colon") is .None
+    assert parse_key_value_pair("price=span.price") == .Some(("price", "span.price"))
+    assert parse_key_value_pair("=empty-name") is .None
+    assert parse_key_value_pair("empty-val=") is .None
+}
+
+test "cli: dispatch_cli version, help, and unknown command emit expected stdout and ExitCode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let ver_args: Vec<str> = ["version"]
+            assert dispatch_cli(ver_args.view_of())? == ExitCode.Ok
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("bleedingfrog ${TOOL_VERSION}")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let help_args: Vec<str> = ["help"]
+            assert dispatch_cli(help_args.view_of())? == ExitCode.Ok
+            let help_out = std.sys.Stdio.Capture.stdout_text()?
+            assert help_out.contains("triage <DB>") && help_out.contains("llms-txt <DB>")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            let bad_args: Vec<str> = ["no-such-cmd"]
+            assert dispatch_cli(bad_args.view_of())? == ExitCode.Usage
+            let err_out = std.sys.Stdio.Capture.stderr_text()?
+            assert err_out.contains("unknown command")
+        }
+    }
+}
+
+test "cli: dispatch_cli executes score, triage, issues --format sarif --fail-on, and export in-process" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes = build_full_stub_routes(false)
+        let td = std.r#test.TempDir.with_prefix("bf-cli-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+        let db_path = std.path.join(td.path(), "cli.db")
+
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let snap = run_crawl(CrawlConfig.for_url("https://demo.test/").with_max_pages(20).with_concurrency(2).with_delay_ms(0))?
+            save_crawl_snapshot(db_path, true, snap)?
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let score_args: Vec<str> = ["score", db_path.clone(), "--json"]
+            assert dispatch_cli(score_args.view_of())? == ExitCode.Ok
+            let score_json = std.sys.Stdio.Capture.stdout_text()?
+            assert score_json.contains("\"overall_score\"") && score_json.contains("\"grade\"")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let triage_args: Vec<str> = ["triage", db_path.clone(), "--top", "5", "--json"]
+            assert dispatch_cli(triage_args.view_of())? == ExitCode.Ok
+            let triage_json = std.sys.Stdio.Capture.stdout_text()?
+            assert triage_json.contains("\"clusters\"")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let sarif_args: Vec<str> = ["issues", db_path.clone(), "--format", "sarif", "--fail-on", "error"]
+            assert dispatch_cli(sarif_args.view_of())? == ExitCode.GateFailed
+            let sarif_out = std.sys.Stdio.Capture.stdout_text()?
+            assert sarif_out.contains("\"version\":\"2.1.0\"")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            let bad_exp: Vec<str> = ["export", db_path.clone(), "--table", "bogus"]
+            assert dispatch_cli(bad_exp.view_of())? == ExitCode.Usage
+        }
+    }
+}

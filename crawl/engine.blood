@@ -1,0 +1,1483 @@
+/// Continuous multi-worker BFS, `--resume`, and List Mode crawl engine with lock-free parallel
+/// HTML/CSS/regex extraction, concurrent sitemapindex expansion, `llms.txt` link verification,
+/// and [[Browser]] effect integration for `--diff-js`.
+namespace bleedingfrog
+
+priv struct FrontierItem {
+    url: str
+    depth: u64
+    in_sitemap: bool
+}
+
+priv struct PreparedLink {
+    dst: str
+    in_scope: bool
+    link_type: str
+    rel: str
+    anchor_text: str
+    scope_allowed: bool
+}
+
+priv struct CrawlPoolState {
+    frontier: Vec<FrontierItem>
+    front_idx: u64
+    in_flight: u64
+    claimed: u64
+    wave_cap: u64
+    spill_frontier_ram_cap: u64
+    next_id: i64
+    limiter: Option<ratelimit.Limiter>
+    discovered: SeenUrlSet
+    sm_url_set: SeenUrlSet
+    blocked_seen: SeenUrlSet
+    external_set: SeenUrlSet
+    image_set: SeenUrlSet
+    pages: Vec<PageRecord>
+    edges: Vec<EdgeRecord>
+    hreflangs: Vec<HreflangRecord>
+    custom_matches: Vec<CustomMatchRecord>
+    redirects: Vec<RedirectRecord>
+    page_vitals: Vec<LabVitalsRecord>
+    spill_frontier: Vec<FrontierQueueRecord>
+    blocked_linked_urls: Vec<str>
+    external_urls: Vec<str>
+    image_refs: Vec<(i64, str, str)>
+}
+
+priv enum PopAction {
+    Work { item: FrontierItem, wait_ns: u64 }
+    WaitIdle
+    Done
+}
+
+priv fn make_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { Error } {
+    std.crypto.SipKey.random() catch {
+        std.os.Errno { code } => fail Error.internal("OS CSPRNG unavailable (errno $code)")
+    }
+}
+
+priv fn agent_token_from_ua(ua: str) -> str {
+    let trimmed = ua.trim()
+    let slash = trimmed.find("/") catch { std.NotFound {} => trimmed.len() }
+    let space = trimmed.find(" ") catch { std.NotFound {} => trimmed.len() }
+    let end = if slash < space { slash } else { space }
+    if end == 0 { "BleedingFrog" } else { trimmed[0..end].clone() }
+}
+
+priv fn blocked_ai_bots_csv(doc: RobotsDoc, path_q: str) -> str {
+    let major: Vec<str> = ["GPTBot", "OAI-SearchBot", "ClaudeBot", "PerplexityBot"]
+    let blocked = [bot.clone() for bot in major if !robots_is_allowed(doc, bot, path_q)]
+    std.text.join(blocked, ",")
+}
+
+/// Worker loop executed concurrently across `min(config.concurrency, 32)` tasks.
+/// HTML parsing, CSS selectors, regex search/extract, and URL resolution run lock-free in parallel.
+priv fn crawl_worker_loop(
+    pool: view std.sync.Shared<std.sync.Mutex<CrawlPoolState>>,
+    config: CrawlConfig,
+    seed_host: str,
+    auth_origin: Option<str>,
+    ua_token: str,
+    is_list_mode: bool,
+    robots_doc: RobotsDoc,
+) needs { http.Client, Browser, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } {
+    let custom_rules = compile_worker_rules(config)
+    loop {
+        let now_ns = std.sys.Clock.now()
+        let action = std.sync.Shared.with_mutex<CrawlPoolState, PopAction>(pool, { mut st =>
+            if st.claimed >= st.wave_cap {
+                return PopAction.Done
+            }
+            if st.front_idx < st.frontier.len() {
+                let item = st.frontier[st.front_idx].clone()
+                st.front_idx += 1
+                st.in_flight += 1
+                st.claimed += 1
+                let wait_ns: u64 = 0
+                if st.limiter is .Some(lim_ref) {
+                    let lim = lim_ref
+                    match lim.reserve(now_ns, 10 * ratelimit.NS_PER_SEC) {
+                        .Reserved(res) => { wait_ns = res.wait_ns },
+                        .Denied { retry_after_ns } => { wait_ns = retry_after_ns },
+                        .ExceedsBurst => (),
+                    }
+                    st.limiter = .Some(lim)
+                }
+                PopAction.Work { item, wait_ns }
+            } else if st.in_flight > 0 {
+                PopAction.WaitIdle
+            } else {
+                PopAction.Done
+            }
+        })
+
+        match action {
+            .Done => break,
+            .WaitIdle => {
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            },
+            .Work { item, wait_ns } => {
+                if wait_ns > 0 {
+                    std.sys.Clock.sleep(std.time.nanos(wait_ns))
+                }
+
+                let landed = fetch_one_landed(item.url, config, auth_origin)
+                let html_bytes = landed.body.len().to_i64()
+                let is_html = landed.status >= 200 && landed.status < 300 && is_html_content_type(landed.content_type)
+                let extracted = if is_html && !landed.body.is_empty() {
+                    extract_html_with_selectors(landed.body.view_of(), config.selector_rules.view_of())
+                } else {
+                    ExtractedPage.empty()
+                }
+
+                let pending_custom: Vec<CustomMatchRecord> = if is_html && !landed.body.is_empty() {
+                    run_custom_rules_on_body(0, item.url, landed.body.view_of(), custom_rules)
+                } else {
+                    []
+                }
+                for sh in extracted.selector_hits {
+                    pending_custom.push(CustomMatchRecord {
+                        page_id: 0,
+                        url: item.url.clone(),
+                        rule_name: sh.name.clone(),
+                        kind: CustomMatchKind.Select.as_str(),
+                        matched: true,
+                        value: sh.value.clone(),
+                    })
+                }
+
+                let resolve_base = match extracted.base_href {
+                    .Some(bh) => resolve_and_normalize(landed.final_url, bh, .None) ?? landed.final_url.clone(),
+                    .None => landed.final_url.clone(),
+                }
+                let resolved_canonical: Option<str> = match extracted.canonical {
+                    .Some(raw_c) => resolve_and_normalize(resolve_base, raw_c, config.strip_query),
+                    .None => .None,
+                }
+                let canonical_mismatch = match resolved_canonical {
+                    .Some(rc) => rc != landed.final_url && rc != item.url,
+                    .None => false,
+                }
+                let resolved_next: Option<str> = match extracted.rel_next {
+                    .Some(rn) => resolve_and_normalize(resolve_base, rn, config.strip_query),
+                    .None => .None,
+                }
+                let resolved_prev: Option<str> = match extracted.rel_prev {
+                    .Some(rp) => resolve_and_normalize(resolve_base, rp, config.strip_query),
+                    .None => .None,
+                }
+
+                let resolved_hreflangs: Vec<(str, str)> = []
+                for hl in extracted.hreflangs {
+                    if resolve_and_normalize(resolve_base, hl.href, config.strip_query) is .Some(du) {
+                        resolved_hreflangs.push((hl.lang.clone(), du))
+                    }
+                }
+                let prepared_links: Vec<PreparedLink> = []
+                for lk in extracted.links {
+                    if resolve_and_normalize(resolve_base, lk.href, config.strip_query) is .Some(dst) {
+                        let in_scope = host_in_scope(seed_host, url_host(dst), config.allow_subdomains)
+                        let scope_allowed = if in_scope {
+                            url_passes_scope_filters(dst, custom_rules)
+                        } else {
+                            false
+                        }
+                        prepared_links.push(PreparedLink {
+                            dst,
+                            in_scope,
+                            link_type: lk.link_type.clone(),
+                            rel: lk.rel.clone(),
+                            anchor_text: lk.anchor_text.clone(),
+                            scope_allowed,
+                        })
+                    }
+                }
+
+                let is_https_page = landed.final_url.starts_with("https://")
+                let mixed_count: i64 = 0
+                let page_imgs: Vec<str> = []
+                for asset in extracted.assets {
+                    let raw_a = asset.url.trim()
+                    if is_https_page && ascii_lower(raw_a).starts_with("http://") {
+                        mixed_count += 1
+                    }
+                    if config.check_images && asset.kind == "image" {
+                        if resolve_and_normalize(resolve_base, raw_a, .None) is .Some(iu) {
+                            if page_imgs.len() < 64 && !page_imgs.contains(iu) {
+                                page_imgs.push(iu)
+                            }
+                        }
+                    }
+                }
+
+                let reasons: Vec<str> = []
+                if landed.fetch_error is .Some(fe) {
+                    reasons.push("fetch error: $fe")
+                } else if landed.status < 200 || landed.status >= 300 {
+                    reasons.push("HTTP ${landed.status}")
+                }
+                if has_noindex_directive(extracted.meta_robots) {
+                    reasons.push("meta robots noindex")
+                }
+                if has_noindex_directive(landed.x_robots_tag) {
+                    reasons.push("X-Robots-Tag noindex")
+                }
+                if canonical_mismatch {
+                    reasons.push("canonicalized to another page")
+                }
+                let indexable = reasons.is_empty() && landed.status >= 200 && landed.status < 300
+                let block_reason: Option<str> = if reasons.is_empty() {
+                    .None
+                } else {
+                    .Some(std.text.join(reasons, "; "))
+                }
+                let page_nofollow = has_nofollow_directive(extracted.meta_robots) ||
+                    has_nofollow_directive(landed.x_robots_tag)
+
+                let title_len: Option<i64> = match extracted.title {
+                    .Some(t) => .Some(t.len().to_i64()),
+                    .None => .None,
+                }
+                let desc_len: Option<i64> = match extracted.description {
+                    .Some(d) => .Some(d.len().to_i64()),
+                    .None => .None,
+                }
+                let text_ratio_bps: i64 = if html_bytes > 0 {
+                    let raw_bps = (extracted.text_bytes * 10_000) / html_bytes.to_u64()
+                    if raw_bps > 10_000 { 10_000 } else { raw_bps.to_i64() }
+                } else {
+                    0
+                }
+                let ai_blocked_bots = blocked_ai_bots_csv(robots_doc, url_path_and_query(landed.final_url))
+                let h1_json = std.json.encode(extracted.h1s)
+                let h2_json = std.json.encode(extracted.h2s)
+                let schema_types_json = std.json.encode(extracted.schema_types)
+                let schema_warnings_json = std.json.encode(extracted.schema_warnings)
+
+                std.sync.Shared.with_mutex<CrawlPoolState, ()>(pool, { mut st =>
+                    let pid = st.next_id
+                    st.next_id += 1
+
+                    for r in landed.redirects {
+                        st.redirects.push(r.clone())
+                    }
+                    for cm in pending_custom {
+                        st.custom_matches.push(CustomMatchRecord {
+                            page_id: pid,
+                            url: cm.url.clone(),
+                            rule_name: cm.rule_name.clone(),
+                            kind: cm.kind.clone(),
+                            matched: cm.matched,
+                            value: cm.value.clone(),
+                        })
+                    }
+                    for (hlang, hdst) in resolved_hreflangs {
+                        st.hreflangs.push(HreflangRecord {
+                            src_id: pid,
+                            lang: hlang.clone(),
+                            dst_url: hdst.clone(),
+                        })
+                    }
+                    if resolved_canonical is .Some(rc) {
+                        let dir = if host_in_scope(seed_host, url_host(rc), config.allow_subdomains) {
+                            LinkDirection.Internal.as_str()
+                        } else {
+                            LinkDirection.External.as_str()
+                        }
+                        st.edges.push(EdgeRecord {
+                            src_id: pid,
+                            dst_url: rc.clone(),
+                            dst_id: .None,
+                            direction: dir,
+                            link_type: LinkKind.Canonical.as_str(),
+                            rel: "canonical",
+                            anchor_text: "",
+                        })
+                    }
+                    for iu in page_imgs {
+                        if !st.image_set.contains(iu) && st.image_refs.len() < 500 {
+                            let _ = st.image_set.insert(iu)
+                            st.image_refs.push((pid, item.url.clone(), iu.clone()))
+                        }
+                    }
+                    for pl in prepared_links {
+                        let dir = if pl.in_scope { LinkDirection.Internal.as_str() } else { LinkDirection.External.as_str() }
+                        st.edges.push(EdgeRecord {
+                            src_id: pid,
+                            dst_url: pl.dst.clone(),
+                            dst_id: .None,
+                            direction: dir,
+                            link_type: pl.link_type.clone(),
+                            rel: pl.rel.clone(),
+                            anchor_text: pl.anchor_text.clone(),
+                        })
+                        if pl.in_scope && pl.scope_allowed && !is_list_mode && !page_nofollow {
+                            if !is_likely_binary_url(pl.dst) && !st.discovered.contains(pl.dst) {
+                                if config.respect_robots && !robots_is_allowed(robots_doc, ua_token, url_path_and_query(pl.dst)) {
+                                    if !st.blocked_seen.contains(pl.dst) {
+                                        let _ = st.blocked_seen.insert(pl.dst)
+                                        st.blocked_linked_urls.push(pl.dst.clone())
+                                    }
+                                } else if item.depth + 1 <= config.max_depth {
+                                    let _ = st.discovered.insert(pl.dst)
+                                    let in_sm = st.sm_url_set.contains(pl.dst)
+                                    let rem_in_ram = st.frontier.len() - st.front_idx
+                                    if st.spill_frontier_ram_cap > 0 && rem_in_ram >= st.spill_frontier_ram_cap {
+                                        st.spill_frontier.push(FrontierQueueRecord {
+                                            url: pl.dst.clone(),
+                                            depth: (item.depth + 1).to_i64(),
+                                            in_sitemap: in_sm,
+                                        })
+                                    } else {
+                                        st.frontier.push(FrontierItem {
+                                            url: pl.dst.clone(),
+                                            depth: item.depth + 1,
+                                            in_sitemap: in_sm,
+                                        })
+                                    }
+                                }
+                            }
+                        } else if !pl.in_scope && config.check_external && !st.external_set.contains(pl.dst) && st.external_urls.len() < 500 {
+                            let _ = st.external_set.insert(pl.dst)
+                            st.external_urls.push(pl.dst.clone())
+                        }
+                    }
+
+                    if landed.vitals is .Some(lv) {
+                        st.page_vitals.push(LabVitalsRecord {
+                            page_id: pid,
+                            fcp_ms: lv.fcp_ms,
+                            lcp_ms: lv.lcp_ms,
+                            ttfb_ms: lv.ttfb_ms,
+                            tbt_ms: lv.tbt_ms,
+                            long_task_count: lv.long_task_count,
+                            layout_ms: lv.layout_ms,
+                            script_ms: lv.script_ms,
+                            render_total_ms: lv.render_total_ms,
+                        })
+                    }
+
+                    let in_sm_final = item.in_sitemap || st.sm_url_set.contains(landed.final_url)
+                    st.pages.push(PageRecord {
+                        id: pid,
+                        url: item.url.clone(),
+                        final_url: landed.final_url.clone(),
+                        url_template: "/",
+                        status: landed.status,
+                        fetch_error: landed.fetch_error.clone(),
+                        transport: landed.transport.clone(),
+                        content_type: landed.content_type.clone(),
+                        html_bytes,
+                        fetch_ms: landed.fetch_ms,
+                        depth: item.depth.to_i64(),
+                        in_sitemap: in_sm_final,
+                        indexable,
+                        index_block_reason: block_reason,
+                        canonical: resolved_canonical,
+                        canonical_mismatch,
+                        meta_robots: extracted.meta_robots,
+                        x_robots_tag: landed.x_robots_tag.clone(),
+                        lang: extracted.lang,
+                        title: extracted.title,
+                        title_len,
+                        description: extracted.description,
+                        desc_len,
+                        og_title: extracted.og_title,
+                        og_image: extracted.og_image,
+                        twitter_card: extracted.twitter_card,
+                        rel_next: resolved_next,
+                        rel_prev: resolved_prev,
+                        h1_count: extracted.h1s.len().to_i64(),
+                        h1_json,
+                        h2_json,
+                        heading_skipped: extracted.heading_skipped,
+                        word_count: extracted.word_count.to_i64(),
+                        text_ratio_bps,
+                        readability_bps: extracted.readability_bps,
+                        tokens_est: extracted.tokens_est.to_i64(),
+                        tables_count: extracted.tables_count.to_i64(),
+                        lists_count: extracted.lists_count.to_i64(),
+                        code_blocks: extracted.code_blocks.to_i64(),
+                        blockquotes_count: extracted.blockquotes_count.to_i64(),
+                        has_time_tag: extracted.has_time_tag,
+                        img_count: extracted.img_count.to_i64(),
+                        img_missing_alt: extracted.img_missing_alt.to_i64(),
+                        img_missing_dims: extracted.img_missing_dims.to_i64(),
+                        mixed_content_count: mixed_count,
+                        form_count: extracted.form_count.to_i64(),
+                        has_schema: !extracted.schema_types.is_empty(),
+                        schema_types_json,
+                        schema_warnings_json,
+                        schema_error_count: extracted.schema_error_count.to_i64(),
+                        hsts: landed.hsts.clone(),
+                        csp: landed.csp.clone(),
+                        xcto: landed.xcto.clone(),
+                        xfo: landed.xfo.clone(),
+                        referrer_policy: landed.referrer_policy.clone(),
+                        cache_control: landed.cache_control.clone(),
+                        ai_blocked_bots,
+                        exact_text_hash: simhash_to_i64(extracted.exact_text_hash),
+                        simhash64: simhash_to_i64(extracted.simhash64),
+                        inbound_count: 0,
+                        outbound_count: 0,
+                    })
+                    st.in_flight -= 1
+                })
+            },
+        }
+    }
+}
+
+/// Fetch `robots.txt` and `llms.txt` and evaluate AI crawler access for `seed_url`.
+pub fn check_ai_access_live(
+    seed_url: str,
+    config: CrawlConfig,
+) -> (str, i64, i64, i64, RobotsDoc, Vec<AiBotStatus>, ParsedLlmsTxt) needs { http.Client, Browser, std.sys.Dns } fails { Error } {
+    let norm = normalize_seed_url(seed_url, config.allow_http, config.strip_query)
+        ?? fail Error.invalid_input("invalid seed URL '$seed_url'")
+    let origin = url_origin(norm) ?? fail Error.invalid_input("missing URL origin '$seed_url'")
+    let auth_origin: Option<str> = .Some(origin.clone())
+
+    let (r_status, r_body, _) = fetch_aux_url("$origin/robots.txt", config, auth_origin)
+    let r_text = if r_status >= 200 && r_status < 300 {
+        std.text.from_utf8_slice(r_body.view_of()) ?? ""
+    } else {
+        ""
+    }
+    let robots_doc = parse_robots(r_text)
+    let ai_bots = evaluate_ai_bots(robots_doc)
+
+    let (l_status, l_body, _) = fetch_aux_url("$origin/llms.txt", config, auth_origin)
+    let l_bytes: i64 = if l_status >= 200 && l_status < 300 { l_body.len().to_i64() } else { 0 }
+    let l_text = if l_status >= 200 && l_status < 300 {
+        std.text.from_utf8_slice(l_body.view_of()) ?? ""
+    } else {
+        ""
+    }
+    let parsed_llms = parse_llms_txt(l_text)
+
+    (origin, r_status, l_status, l_bytes, robots_doc, ai_bots, parsed_llms)
+}
+
+priv fn discover_sitemaps(
+    seed_origin: str,
+    seed_host: str,
+    robots_doc: RobotsDoc,
+    config: CrawlConfig,
+) -> (Vec<SitemapRecord>, Vec<str>, SeenUrlSet) needs { http.Client, Browser, std.sys.Dns, std.sys.Random } fails { Error } {
+    let sitemaps: Vec<SitemapRecord> = []
+    let sitemap_urls: Vec<str> = []
+    let sm_url_set = SeenUrlSet.new()
+    let auth_origin: Option<str> = .Some(seed_origin.clone())
+
+    let sm_wave: Vec<str> = []
+    for sm in robots_doc.sitemaps {
+        if normalize_url(sm, .None) is .Some(nu) {
+            if host_in_scope(seed_host, url_host(nu), config.allow_subdomains) && !sm_wave.contains(nu) {
+                if config.allow_http || !nu.starts_with("http://") {
+                    sm_wave.push(nu)
+                }
+            }
+        }
+    }
+    if sm_wave.is_empty() {
+        sm_wave.push("$seed_origin/sitemap.xml")
+    }
+    let sm_seen = std.SecureMap.with_key<str, bool>(make_sip_key()?)
+    let total_sm_fetched: u64 = 0
+    let round: u64 = 0
+
+    while !sm_wave.is_empty() && total_sm_fetched < 24 && round < 4 {
+        let batch_urls: Vec<str> = []
+        let batch_reqs: Vec<http.ClientRequest> = []
+        let proxied_urls: Vec<str> = []
+        for u in sm_wave {
+            if total_sm_fetched + batch_urls.len() + proxied_urls.len() >= 24 { break }
+            if !sm_seen.contains(u) {
+                sm_seen.insert(u.clone(), true)
+                if proxy_blocks_direct_egress(config, u) {
+                    proxied_urls.push(u.clone())
+                } else {
+                    batch_urls.push(u.clone())
+                    batch_reqs.push(make_get_request(u, config, auth_origin))
+                }
+            }
+        }
+        sm_wave.clear()
+        if batch_urls.is_empty() && proxied_urls.is_empty() { break }
+        total_sm_fetched += batch_urls.len() + proxied_urls.len()
+
+        for sm_url in proxied_urls {
+            let (st, body_vec, err_opt) = fetch_aux_url(sm_url, config, auth_origin)
+            if st >= 200 && st < 300 && !body_vec.is_empty() {
+                let parsed = parse_sitemap(body_vec.view_of())
+                sitemaps.push(SitemapRecord {
+                    url: sm_url.clone(),
+                    kind: parsed.kind.clone(),
+                    status: st,
+                    entry_count: (parsed.urls.len() + parsed.child_sitemaps.len()).to_i64(),
+                    error: parsed.error,
+                })
+                for child in parsed.child_sitemaps {
+                    if normalize_url(child, .None) is .Some(cu) {
+                        if host_in_scope(seed_host, url_host(cu), config.allow_subdomains) && !sm_seen.contains(cu) {
+                            sm_wave.push(cu)
+                        }
+                    }
+                }
+                for entry in parsed.urls {
+                    if normalize_url(entry.loc, config.strip_query) is .Some(eu) {
+                        if host_in_scope(seed_host, url_host(eu), config.allow_subdomains) && !is_likely_binary_url(eu) {
+                            if !sm_url_set.contains(eu) {
+                                let _ = sm_url_set.insert(eu)
+                                sitemap_urls.push(eu)
+                            }
+                        }
+                    }
+                }
+            } else {
+                sitemaps.push(SitemapRecord {
+                    url: sm_url.clone(),
+                    kind: "error",
+                    status: st,
+                    entry_count: 0,
+                    error: match err_opt {
+                        .Some(e) => .Some(e),
+                        .None => .Some("HTTP $st"),
+                    },
+                })
+            }
+        }
+
+        if !batch_reqs.is_empty() {
+            let sm_res = http.Client.execute_all(batch_reqs.view_of(), 8)
+            for idx in 0..batch_urls.len() {
+                let sm_url = batch_urls[idx].clone()
+                match sm_res[idx] {
+                    .Ok(resp) => {
+                        let st = resp.status.to_i64()
+                        if is_redirect_status(resp.status) {
+                            if resp.header("location") is .Some(loc) {
+                                if resolve_and_normalize(sm_url, loc, .None) is .Some(nu) {
+                                    let no_downgrade = !(sm_url.starts_with("https://") && nu.starts_with("http://"))
+                                    if no_downgrade && host_in_scope(seed_host, url_host(nu), config.allow_subdomains) && !sm_seen.contains(nu) {
+                                        sm_wave.push(nu)
+                                    }
+                                }
+                            }
+                            continue
+                        }
+                        let body = resp.bytes()
+                        if st >= 200 && st < 300 && body.len > 0 {
+                            let parsed = parse_sitemap(body)
+                            sitemaps.push(SitemapRecord {
+                                url: sm_url,
+                                kind: parsed.kind.clone(),
+                                status: st,
+                                entry_count: (parsed.urls.len() + parsed.child_sitemaps.len()).to_i64(),
+                                error: parsed.error,
+                            })
+                            for child in parsed.child_sitemaps {
+                                if normalize_url(child, .None) is .Some(cu) {
+                                    if host_in_scope(seed_host, url_host(cu), config.allow_subdomains) && !sm_seen.contains(cu) {
+                                        sm_wave.push(cu)
+                                    }
+                                }
+                            }
+                            for entry in parsed.urls {
+                                if normalize_url(entry.loc, config.strip_query) is .Some(eu) {
+                                    if host_in_scope(seed_host, url_host(eu), config.allow_subdomains) && !is_likely_binary_url(eu) {
+                                        if !sm_url_set.contains(eu) {
+                                            let _ = sm_url_set.insert(eu)
+                                            sitemap_urls.push(eu)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            sitemaps.push(SitemapRecord {
+                                url: sm_url,
+                                kind: "error",
+                                status: st,
+                                entry_count: 0,
+                                error: .Some("HTTP $st"),
+                            })
+                        }
+                    },
+                    .Err(err) => {
+                        sitemaps.push(SitemapRecord {
+                            url: sm_url,
+                            kind: "error",
+                            status: 0,
+                            entry_count: 0,
+                            error: .Some(format_client_error(err)),
+                        })
+                    },
+                }
+            }
+        }
+        round += 1
+    }
+    (sitemaps, sitemap_urls, sm_url_set)
+}
+
+priv fn verify_llms_links(
+    seed_origin: str,
+    parsed_llms: ParsedLlmsTxt,
+    pages: [PageRecord],
+    config: CrawlConfig,
+) -> Vec<LlmsLinkRecord> needs { http.Client } {
+    let out: Vec<LlmsLinkRecord> = []
+    if parsed_llms.links.is_empty() { return out }
+    let auth_origin: Option<str> = .Some(seed_origin.clone())
+
+    let crawled_status: Map<str, i64> = Map.new()
+    for p in pages {
+        crawled_status.insert(p.url.clone(), p.status)
+        if p.final_url != p.url { crawled_status.insert(p.final_url.clone(), p.status) }
+    }
+
+    let probe_urls: Vec<str> = []
+    let probe_reqs: Vec<http.ClientRequest> = []
+    let resolved_llms: Vec<(str, str, str)> = []
+    for lk in parsed_llms.links {
+        if resolve_and_normalize("$seed_origin/", lk.url, config.strip_query) is .Some(nu) {
+            resolved_llms.push((lk.section.clone(), lk.title.clone(), nu.clone()))
+            if !crawled_status.contains(nu) && !probe_urls.contains(nu) && probe_urls.len() < 64 {
+                if !proxy_blocks_direct_egress(config, nu) {
+                    probe_urls.push(nu.clone())
+                    probe_reqs.push(make_head_request(nu, config, auth_origin))
+                }
+            }
+        }
+    }
+
+    let probed_status: Map<str, i64> = Map.new()
+    if !probe_reqs.is_empty() {
+        let lres = http.Client.execute_all(probe_reqs.view_of(), 8)
+        for idx in 0..probe_urls.len() {
+            let st_code: i64 = match lres[idx] {
+                .Ok(r) => r.status.to_i64(),
+                .Err(_) => 0,
+            }
+            probed_status.insert(probe_urls[idx].clone(), st_code)
+        }
+    }
+
+    for (sec, ltitle, nu) in resolved_llms {
+        let st_code = match crawled_status.lookup(nu) {
+            .Some(s) => s,
+            .None => probed_status.lookup(nu) ?? 0,
+        }
+        out.push(LlmsLinkRecord {
+            section: sec.clone(),
+            title: ltitle.clone(),
+            url: nu.clone(),
+            status: st_code,
+        })
+    }
+    out
+}
+
+priv fn run_js_diff_sample(
+    pages: [PageRecord],
+    edges: [EdgeRecord],
+    config: CrawlConfig,
+    auth_origin: Option<str>,
+    mut js_diffs: Vec<JsDiffRecord>,
+    mut page_vitals: Vec<LabVitalsRecord>,
+) needs { Browser, std.sys.Dns } {
+    if config.diff_js_limit == 0 || config.use_js { return }
+    if !Browser.is_available() { return }
+
+    let checked: u64 = 0
+    for p in pages {
+        if checked >= config.diff_js_limit { break }
+        if p.status >= 200 && p.status < 300 && is_html_content_type(p.content_type) {
+            if check_url_network_policy(p.final_url, NetworkPolicy { allow_http: config.allow_http, allow_private_ips: config.allow_private_ips }) is .Some(_) {
+                continue
+            }
+            let br = Browser.render(p.final_url, build_browser_options(config, p.final_url, auth_origin, true, config.collect_vitals))
+            if br.ok {
+                let csr = extract_html(std.bytes.of_str(br.html).view_of())
+                let ssr_links: i64 = 0
+                for e in edges {
+                    if e.src_id == p.id && e.link_type == LinkKind.Anchor.as_str() { ssr_links += 1 }
+                }
+                let csr_links = csr.links.len().to_i64()
+                let title_changed = csr.title != p.title
+                let csr_can: Option<str> = match csr.canonical {
+                    .Some(rc) => resolve_and_normalize(p.final_url, rc, config.strip_query),
+                    .None => .None,
+                }
+                let canonical_changed = csr_can != p.canonical
+                let schema_added_by_js = !p.has_schema && !csr.schema_types.is_empty()
+                js_diffs.push(JsDiffRecord {
+                    page_id: p.id,
+                    ssr_word_count: p.word_count,
+                    csr_word_count: csr.word_count.to_i64(),
+                    ssr_links,
+                    csr_links,
+                    title_changed,
+                    canonical_changed,
+                    schema_added_by_js,
+                })
+                if br.vitals is .Some(lv) {
+                    page_vitals.push(LabVitalsRecord {
+                        page_id: p.id,
+                        fcp_ms: lv.fcp_ms,
+                        lcp_ms: lv.lcp_ms,
+                        ttfb_ms: lv.ttfb_ms,
+                        tbt_ms: lv.tbt_ms,
+                        long_task_count: lv.long_task_count,
+                        layout_ms: lv.layout_ms,
+                        script_ms: lv.script_ms,
+                        render_total_ms: lv.render_total_ms,
+                    })
+                }
+                checked += 1
+            }
+        }
+    }
+}
+
+priv fn build_host_limiter(effective_delay_ms: u64) -> Option<ratelimit.Limiter> {
+    if effective_delay_ms == 0 { return .None }
+    let period_ns = effective_delay_ms * ratelimit.NS_PER_MS
+    let rcfg = match try ratelimit.Config.every(period_ns, 1) {
+        .Ok(c) => c,
+        .Err(_) => ratelimit.Config.unlimited(),
+    }
+    .Some(ratelimit.Limiter.new(rcfg))
+}
+
+priv fn probe_external_urls(
+    external_urls: [str],
+    config: CrawlConfig,
+) -> Vec<(str, i64)> needs { http.Client } {
+    let out: Vec<(str, i64)> = []
+    if !config.check_external || external_urls.len == 0 { return out }
+    let allowed_urls: Vec<str> = []
+    let head_reqs: Vec<http.ClientRequest> = []
+    for eu in external_urls {
+        if proxy_blocks_direct_egress(config, eu) {
+            out.push((eu.clone(), 0))
+        } else {
+            allowed_urls.push(eu.clone())
+            // Never attach auth or sensitive headers when probing external links.
+            head_reqs.push(make_head_request(eu, config, .None))
+        }
+    }
+    if !head_reqs.is_empty() {
+        let head_res = http.Client.execute_all(head_reqs.view_of(), config.concurrency)
+        for idx in 0..allowed_urls.len() {
+            let st_code: i64 = match head_res[idx] {
+                .Ok(r) => r.status.to_i64(),
+                .Err(_) => 0,
+            }
+            out.push((allowed_urls[idx].clone(), st_code))
+        }
+    }
+    out
+}
+
+priv fn probe_broken_images(
+    image_refs: [(i64, str, str)],
+    config: CrawlConfig,
+    auth_origin: Option<str>,
+) -> Vec<(i64, str, str, i64)> needs { http.Client } {
+    let out: Vec<(i64, str, str, i64)> = []
+    if !config.check_images || image_refs.len == 0 { return out }
+    let allowed_refs: Vec<(i64, str, str)> = []
+    let img_reqs: Vec<http.ClientRequest> = []
+    for (pid, purl, img_u) in image_refs {
+        if proxy_blocks_direct_egress(config, img_u) {
+            continue
+        }
+        allowed_refs.push((pid, purl.clone(), img_u.clone()))
+        // Auth headers attach ONLY if image URL shares the exact authenticated seed origin.
+        img_reqs.push(make_head_request(img_u, config, auth_origin))
+    }
+    if !img_reqs.is_empty() {
+        let img_res = http.Client.execute_all(img_reqs.view_of(), config.concurrency)
+        for idx in 0..allowed_refs.len() {
+            let st_code: i64 = match img_res[idx] {
+                .Ok(r) => r.status.to_i64(),
+                .Err(_) => 0,
+            }
+            if st_code == 0 || st_code >= 400 {
+                let (pid, purl, iurl) = allowed_refs[idx]
+                out.push((pid, purl.clone(), iurl.clone(), st_code))
+            }
+        }
+    }
+    out
+}
+
+/// Run a continuous-worker spider crawl, `--resume` continuation, or List Mode crawl and return
+/// a finalized [[CrawlSnapshot]] containing inferred URL templates and all 55 crawl audit checks.
+pub fn run_crawl(config: CrawlConfig) -> CrawlSnapshot needs { http.Client, Browser, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, bsqlite.Error } {
+    validate_crawl_config(config)?
+    run_session_login(config)?
+    let started_ns = std.sys.Clock.wall().ns
+    let resume_opt: Option<ResumeState> = match config.resume_from {
+        .Some(rp) => .Some(load_resume_state(rp)?),
+        .None => .None,
+    }
+
+    let is_list_mode = !config.list_urls.is_empty()
+    let effective_seed_raw = if !config.seed_url.is_empty() {
+        config.seed_url.clone()
+    } else if resume_opt is .Some(rs) {
+        rs.target.clone()
+    } else if !config.list_urls.is_empty() {
+        config.list_urls[0].clone()
+    } else {
+        fail Error.invalid_input("missing seed URL, --urls-file, or --resume")
+    }
+    let seed = normalize_seed_url(effective_seed_raw, config.allow_http, config.strip_query)
+        ?? fail Error.invalid_input("invalid seed URL '$effective_seed_raw'")
+    let seed_origin = url_origin(seed) ?? fail Error.invalid_input("invalid seed origin '$seed'")
+    let seed_host = url_host(seed)
+    let ua_token = agent_token_from_ua(config.user_agent)
+    let scope_rules = compile_worker_rules(config)
+
+    let (_, robots_status, llms_status, llms_bytes, robots_doc, ai_bots, parsed_llms) =
+        check_ai_access_live(seed, config)?
+
+    let effective_delay_ms = config.delay_ms
+    if config.respect_robots {
+        if robots_crawl_delay_ms(robots_doc, ua_token) is .Some(rd) {
+            if rd > effective_delay_ms { effective_delay_ms = rd }
+        }
+    }
+
+    let (sitemaps, sitemap_urls, sm_url_set) = if !is_list_mode {
+        discover_sitemaps(seed_origin, seed_host, robots_doc, config)?
+    } else {
+        (Vec.new<SitemapRecord>(), Vec.new<str>(), SeenUrlSet.new())
+    }
+
+    let discovered = SeenUrlSet.new()
+    let frontier: Vec<FrontierItem> = []
+    let init_pages: Vec<PageRecord> = []
+    let init_edges: Vec<EdgeRecord> = []
+    let init_hreflangs: Vec<HreflangRecord> = []
+    let init_custom: Vec<CustomMatchRecord> = []
+    let init_redirects: Vec<RedirectRecord> = []
+    let init_js_diffs: Vec<JsDiffRecord> = []
+    let init_vitals: Vec<LabVitalsRecord> = []
+    let init_next_id: i64 = 1
+    let init_claimed: u64 = 0
+
+    if resume_opt is .Some(rs) {
+        for p in rs.pages {
+            let _ = discovered.insert(p.url)
+            if p.final_url != p.url { let _ = discovered.insert(p.final_url) }
+            if p.id >= init_next_id { init_next_id = p.id + 1 }
+            init_pages.push(p.clone())
+        }
+        init_claimed = init_pages.len()
+        for e in rs.edges { init_edges.push(e.clone()) }
+        for h in rs.hreflangs { init_hreflangs.push(h.clone()) }
+        for cm in rs.custom_matches { init_custom.push(cm.clone()) }
+        for r in rs.redirects { init_redirects.push(r.clone()) }
+        for jd in rs.js_diffs { init_js_diffs.push(jd) }
+        for pv in rs.page_vitals { init_vitals.push(pv.clone()) }
+        if sitemaps.is_empty() {
+            for sm in rs.sitemaps { sitemaps.push(sm.clone()) }
+        }
+        for fq in rs.frontier_queue {
+            if !discovered.contains(fq.url) && url_passes_scope_filters(fq.url, scope_rules) {
+                let _ = discovered.insert(fq.url)
+                frontier.push(FrontierItem {
+                    url: fq.url.clone(),
+                    depth: if fq.depth < 0 { 0 } else { fq.depth.to_u64() },
+                    in_sitemap: fq.in_sitemap || sm_url_set.contains(fq.url),
+                })
+            }
+        }
+        for su in sitemap_urls {
+            if !discovered.contains(su) && url_passes_scope_filters(su, scope_rules) {
+                if !config.respect_robots || robots_is_allowed(robots_doc, ua_token, url_path_and_query(su)) {
+                    let _ = discovered.insert(su)
+                    frontier.push(FrontierItem { url: su.clone(), depth: 1, in_sitemap: true })
+                }
+            }
+        }
+    } else if is_list_mode {
+        for raw_u in config.list_urls {
+            if normalize_seed_url(raw_u, config.allow_http, config.strip_query) is .Some(nu) {
+                if !discovered.contains(nu) && url_passes_scope_filters(nu, scope_rules) {
+                    let _ = discovered.insert(nu)
+                    frontier.push(FrontierItem { url: nu, depth: 0, in_sitemap: false })
+                }
+            }
+        }
+    } else {
+        if config.respect_robots && !robots_is_allowed(robots_doc, ua_token, url_path_and_query(seed)) {
+            let blocked_snap = CrawlSnapshot {
+                target: seed,
+                seed_origin,
+                mode: CrawlMode.Spider.as_str(),
+                started_at_ns: started_ns,
+                finished_at_ns: std.sys.Clock.wall().ns,
+                status: "blocked_by_robots",
+                max_pages: config.max_pages,
+                pages_discovered: 1,
+                pages_crawled: 0,
+                pages_queued: 0,
+                truncated: false,
+                graph_usable: false,
+                robots_txt_status: robots_status,
+                llms_txt_status: llms_status,
+                llms_txt_bytes: llms_bytes,
+                slow_page_ms: config.slow_page_ms.to_i64(),
+                large_html_bytes: config.large_html_bytes.to_i64(),
+                pages: [],
+                edges: [],
+                hreflangs: [],
+                custom_matches: [],
+                redirects: [],
+                sitemaps,
+                sitemap_urls,
+                ai_bots,
+                js_diffs: [],
+                page_vitals: [],
+                llms_links: [],
+                remaining_frontier: [],
+                blocked_linked_urls: [],
+                external_statuses: [],
+                broken_images: [],
+                issues: [],
+            }
+            return finalize_snapshot(move blocked_snap)
+        }
+
+        let _ = discovered.insert(seed)
+        let seed_in_sm = sm_url_set.contains(seed)
+        frontier.push(FrontierItem { url: seed.clone(), depth: 0, in_sitemap: seed_in_sm })
+
+        for su in sitemap_urls {
+            if !discovered.contains(su) && url_passes_scope_filters(su, scope_rules) {
+                if !config.respect_robots || robots_is_allowed(robots_doc, ua_token, url_path_and_query(su)) {
+                    let _ = discovered.insert(su)
+                    frontier.push(FrontierItem { url: su.clone(), depth: 1, in_sitemap: true })
+                }
+            }
+        }
+    }
+
+    let limiter_opt = build_host_limiter(effective_delay_ms)
+
+    let pool_state = CrawlPoolState {
+        frontier,
+        front_idx: 0,
+        in_flight: 0,
+        claimed: init_claimed,
+        wave_cap: config.max_pages,
+        spill_frontier_ram_cap: 0,
+        next_id: init_next_id,
+        limiter: limiter_opt,
+        discovered,
+        sm_url_set,
+        blocked_seen: SeenUrlSet.new(),
+        external_set: SeenUrlSet.new(),
+        image_set: SeenUrlSet.new(),
+        pages: init_pages,
+        edges: init_edges,
+        hreflangs: init_hreflangs,
+        custom_matches: init_custom,
+        redirects: init_redirects,
+        page_vitals: init_vitals,
+        spill_frontier: [],
+        blocked_linked_urls: [],
+        external_urls: [],
+        image_refs: [],
+    }
+    let pool = std.sync.Shared.new_mutex<CrawlPoolState>(move pool_state)
+
+    let auth_origin: Option<str> = .Some(seed_origin.clone())
+    let worker_count = if config.concurrency > 32 { 32 } else if config.concurrency == 0 { 1 } else { config.concurrency }
+    if worker_count == 1 {
+        crawl_worker_loop(pool, config, seed_host, auth_origin, ua_token, is_list_mode, robots_doc)
+    } else {
+        std.tasks.parallel_for(worker_count, { _ =>
+            crawl_worker_loop(pool, config, seed_host, auth_origin, ua_token, is_list_mode, robots_doc)
+        })
+    }
+
+    let final_st = match std.sync.Shared.try_unwrap_mutex<CrawlPoolState>(move pool) {
+        .Ok(st) => st,
+        .Err(still) => {
+            std.sync.Shared.release_mutex(move still)
+            fail Error.internal("crawl worker pool still held active references after parallel_for")
+        },
+    }
+
+    final_st.pages.sort_by { a, b =>
+        if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+    }
+
+    let js_diffs = init_js_diffs
+    let page_vitals = final_st.page_vitals
+    run_js_diff_sample(final_st.pages.view_of(), final_st.edges.view_of(), config, auth_origin, mut js_diffs, mut page_vitals)
+
+    let llms_links = verify_llms_links(seed_origin, parsed_llms, final_st.pages.view_of(), config)
+    let external_statuses = probe_external_urls(final_st.external_urls.view_of(), config)
+    let broken_images = probe_broken_images(final_st.image_refs.view_of(), config, auth_origin)
+
+    let remaining_frontier: Vec<FrontierQueueRecord> = []
+    let rem_cap = if final_st.frontier.len() > final_st.front_idx + 50_000 {
+        final_st.front_idx + 50_000
+    } else {
+        final_st.frontier.len()
+    }
+    for fi in final_st.front_idx..rem_cap {
+        let it = final_st.frontier[fi]
+        remaining_frontier.push(FrontierQueueRecord {
+            url: it.url.clone(),
+            depth: it.depth.to_i64(),
+            in_sitemap: it.in_sitemap,
+        })
+    }
+
+    let pages_queued = final_st.frontier.len() - final_st.front_idx
+    let pages_crawled = final_st.pages.len()
+    let pages_discovered = final_st.discovered.len()
+    let truncated = pages_queued > 0
+    let graph_usable = !is_list_mode && !truncated
+    let mode = if is_list_mode { CrawlMode.List } else { CrawlMode.Spider }
+
+    let snap = CrawlSnapshot {
+        target: seed,
+        seed_origin,
+        mode: mode.as_str(),
+        started_at_ns: started_ns,
+        finished_at_ns: std.sys.Clock.wall().ns,
+        status: "complete",
+        max_pages: config.max_pages,
+        pages_discovered,
+        pages_crawled,
+        pages_queued,
+        truncated,
+        graph_usable,
+        robots_txt_status: robots_status,
+        llms_txt_status: llms_status,
+        llms_txt_bytes: llms_bytes,
+        slow_page_ms: config.slow_page_ms.to_i64(),
+        large_html_bytes: config.large_html_bytes.to_i64(),
+        pages: final_st.pages,
+        edges: final_st.edges,
+        hreflangs: final_st.hreflangs,
+        custom_matches: final_st.custom_matches,
+        redirects: final_st.redirects,
+        sitemaps,
+        sitemap_urls,
+        ai_bots,
+        js_diffs,
+        page_vitals,
+        llms_links,
+        remaining_frontier,
+        blocked_linked_urls: final_st.blocked_linked_urls,
+        external_statuses,
+        broken_images,
+        issues: [],
+    }
+    finalize_snapshot(move snap)
+}
+
+priv fn is_same_fs_path(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    let ra = std.sys.Fs.resolve(a) catch { std.sys.IoError { .. } => std.path.normalize(a) }
+    let rb = std.sys.Fs.resolve(b) catch { std.sys.IoError { .. } => std.path.normalize(b) }
+    ra == rb
+}
+
+priv fn remove_wal_sidecars_quiet(db_path: str) needs { std.sys.Fs } {
+    let wal = "${db_path}-wal"
+    let shm = "${db_path}-shm"
+    if std.sys.Fs.exists(wal) ?? false { std.sys.Fs.remove(wal) ?? () }
+    if std.sys.Fs.exists(shm) ?? false { std.sys.Fs.remove(shm) ?? () }
+}
+
+priv fn remove_db_files_quiet(db_path: str) needs { std.sys.Fs } {
+    if std.sys.Fs.exists(db_path) ?? false { std.sys.Fs.remove(db_path) ?? () }
+    remove_wal_sidecars_quiet(db_path)
+}
+
+/// Enterprise 3-tier streaming crawl: writes pages, edges, redirects, hreflangs, vitals, and
+/// overflow frontier URLs directly to WAL SQLite in bounded waves (`config.batch_flush_pages`),
+/// keeping RAM flat at O(batch_size + 16B * discovered_urls) for 500k-5M URL scale.
+/// Safely stages and atomically swaps when resuming in-place (`--resume site.db -o site.db`).
+pub fn run_crawl_to_db(
+    config: CrawlConfig,
+    db_path: str,
+) -> McpCrawlSummary needs { http.Client, Browser, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, bsqlite.Error, std.sys.IoError } {
+    let in_place_resume = match config.resume_from {
+        .Some(rp) => is_same_fs_path(rp, db_path),
+        .None => false,
+    }
+    if !in_place_resume {
+        return run_crawl_to_db_into(config, db_path, db_path)?
+    }
+    let rb = std.sys.Random.bytes(6) catch {
+        std.os.Errno { code } => fail Error.internal("OS CSPRNG unavailable (errno $code)")
+    }
+    let stage_path = "${db_path}.resume.${hex_bytes_lower(rb.view_of())}.tmp"
+    errdefer remove_db_files_quiet(stage_path)
+    let summary = run_crawl_to_db_into(config, stage_path, db_path)?
+    remove_wal_sidecars_quiet(stage_path)
+    remove_wal_sidecars_quiet(db_path)
+    std.sys.Fs.rename(stage_path, db_path)?
+    summary
+}
+
+priv fn run_crawl_to_db_into(
+    config: CrawlConfig,
+    work_db_path: str,
+    display_db_path: str,
+) -> McpCrawlSummary needs { http.Client, Browser, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, bsqlite.Error, std.sys.IoError } {
+    validate_crawl_config(config)?
+    run_session_login(config)?
+    let started_ns = std.sys.Clock.wall().ns
+
+    let db = open_streaming_db(work_db_path, config.overwrite)?
+    defer bsqlite.Database.close(move db)
+
+    let discovered = SeenUrlSet.new()
+    let init_next_id: i64 = 1
+    let init_claimed: u64 = 0
+    let resume_target = ""
+    let init_js_diffs: Vec<JsDiffRecord> = []
+    if config.resume_from is .Some(rp) {
+        let (rt, _, res_seen, next_id, crawled_n, prev_jds) = hydrate_streaming_resume(rp, mut db)?
+        resume_target = rt
+        discovered = res_seen
+        init_next_id = next_id
+        init_claimed = crawled_n
+        init_js_diffs = prev_jds
+    }
+
+    let is_list_mode = !config.list_urls.is_empty()
+    let effective_seed_raw = if !config.seed_url.is_empty() {
+        config.seed_url.clone()
+    } else if !resume_target.is_empty() {
+        resume_target.clone()
+    } else if !config.list_urls.is_empty() {
+        config.list_urls[0].clone()
+    } else {
+        fail Error.invalid_input("missing seed URL, --urls-file, or --resume")
+    }
+    let seed = normalize_seed_url(effective_seed_raw, config.allow_http, config.strip_query)
+        ?? fail Error.invalid_input("invalid seed URL '$effective_seed_raw'")
+    let seed_origin = url_origin(seed) ?? fail Error.invalid_input("invalid seed origin '$seed'")
+    let seed_host = url_host(seed)
+    let ua_token = agent_token_from_ua(config.user_agent)
+    let scope_rules = compile_worker_rules(config)
+
+    let (_, robots_status, llms_status, llms_bytes, robots_doc, ai_bots, parsed_llms) =
+        check_ai_access_live(seed, config)?
+
+    let effective_delay_ms = config.delay_ms
+    if config.respect_robots {
+        if robots_crawl_delay_ms(robots_doc, ua_token) is .Some(rd) {
+            if rd > effective_delay_ms { effective_delay_ms = rd }
+        }
+    }
+
+    let (sitemaps, sitemap_urls, sm_url_set) = if !is_list_mode {
+        discover_sitemaps(seed_origin, seed_host, robots_doc, config)?
+    } else {
+        (Vec.new<SitemapRecord>(), Vec.new<str>(), SeenUrlSet.new())
+    }
+
+    let frontier: Vec<FrontierItem> = []
+    if config.resume_from is .Some(_) {
+        let initial_refill = refill_frontier_chunk(mut db, FRONTIER_REFILL_CHUNK)?
+        for fq in initial_refill {
+            if url_passes_scope_filters(fq.url, scope_rules) {
+                frontier.push(FrontierItem {
+                    url: fq.url.clone(),
+                    depth: if fq.depth < 0 { 0 } else { fq.depth.to_u64() },
+                    in_sitemap: fq.in_sitemap || sm_url_set.contains(fq.url),
+                })
+            }
+        }
+        let extra_spill: Vec<FrontierQueueRecord> = []
+        for su in sitemap_urls {
+            if !discovered.contains(su) && url_passes_scope_filters(su, scope_rules) {
+                if !config.respect_robots || robots_is_allowed(robots_doc, ua_token, url_path_and_query(su)) {
+                    let _ = discovered.insert(su)
+                    if frontier.len() < FRONTIER_RAM_CAP {
+                        frontier.push(FrontierItem { url: su.clone(), depth: 1, in_sitemap: true })
+                    } else {
+                        extra_spill.push(FrontierQueueRecord { url: su.clone(), depth: 1, in_sitemap: true })
+                    }
+                }
+            }
+        }
+        if !extra_spill.is_empty() {
+            flush_stream_batch(mut db, StreamBatch { spill_frontier: extra_spill })?
+        }
+    } else if is_list_mode {
+        let list_spill: Vec<FrontierQueueRecord> = []
+        for raw_u in config.list_urls {
+            if normalize_seed_url(raw_u, config.allow_http, config.strip_query) is .Some(nu) {
+                if !discovered.contains(nu) && url_passes_scope_filters(nu, scope_rules) {
+                    let _ = discovered.insert(nu)
+                    if frontier.len() < FRONTIER_RAM_CAP {
+                        frontier.push(FrontierItem { url: nu, depth: 0, in_sitemap: false })
+                    } else {
+                        list_spill.push(FrontierQueueRecord { url: nu, depth: 0, in_sitemap: false })
+                    }
+                }
+            }
+        }
+        if !list_spill.is_empty() {
+            flush_stream_batch(mut db, StreamBatch { spill_frontier: list_spill })?
+        }
+    } else {
+        if config.respect_robots && !robots_is_allowed(robots_doc, ua_token, url_path_and_query(seed)) {
+            let (errs, warns, infos) = finalize_streamed_db(mut db, StreamFinalizeMeta {
+                target: seed.clone(),
+                seed_origin,
+                mode: CrawlMode.Spider.as_str(),
+                started_at_ns: started_ns,
+                finished_at_ns: std.sys.Clock.wall().ns,
+                status: "blocked_by_robots",
+                max_pages: config.max_pages,
+                pages_discovered: 1,
+                pages_crawled: 0,
+                pages_queued: 0,
+                truncated: false,
+                graph_usable: false,
+                robots_txt_status: robots_status,
+                llms_txt_status: llms_status,
+                llms_txt_bytes: llms_bytes,
+                slow_page_ms: config.slow_page_ms.to_i64(),
+                large_html_bytes: config.large_html_bytes.to_i64(),
+                sitemaps,
+                sitemap_urls,
+                ai_bots,
+                js_diffs: [],
+                llms_links: [],
+                blocked_linked_urls: [],
+                external_statuses: [],
+                broken_images: [],
+            })?
+            return McpCrawlSummary {
+                target: seed,
+                mode: CrawlMode.Spider.as_str(),
+                db_path: display_db_path.clone(),
+                status: "blocked_by_robots",
+                pages_discovered: 1,
+                pages_crawled: 0,
+                pages_queued: 0,
+                truncated: false,
+                graph_usable: false,
+                robots_txt_status: robots_status,
+                llms_txt_status: llms_status,
+                error_issues: errs,
+                warn_issues: warns,
+                info_issues: infos,
+            }
+        }
+
+        let _ = discovered.insert(seed)
+        frontier.push(FrontierItem { url: seed.clone(), depth: 0, in_sitemap: sm_url_set.contains(seed) })
+        let sm_spill: Vec<FrontierQueueRecord> = []
+        for su in sitemap_urls {
+            if !discovered.contains(su) && url_passes_scope_filters(su, scope_rules) {
+                if !config.respect_robots || robots_is_allowed(robots_doc, ua_token, url_path_and_query(su)) {
+                    let _ = discovered.insert(su)
+                    if frontier.len() < FRONTIER_RAM_CAP {
+                        frontier.push(FrontierItem { url: su.clone(), depth: 1, in_sitemap: true })
+                    } else {
+                        sm_spill.push(FrontierQueueRecord { url: su.clone(), depth: 1, in_sitemap: true })
+                    }
+                }
+            }
+        }
+        if !sm_spill.is_empty() {
+            flush_stream_batch(mut db, StreamBatch { spill_frontier: sm_spill })?
+        }
+    }
+
+    let limiter_opt = build_host_limiter(effective_delay_ms)
+
+    let batch_size = if config.batch_flush_pages == 0 { 250 } else { config.batch_flush_pages }
+    let ram_cap = if config.batch_flush_pages < 64 { config.batch_flush_pages * 2 } else { FRONTIER_RAM_CAP }
+    let worker_count = if config.concurrency > 32 { 32 } else if config.concurrency == 0 { 1 } else { config.concurrency }
+
+    let state = CrawlPoolState {
+        frontier,
+        front_idx: 0,
+        in_flight: 0,
+        claimed: init_claimed,
+        wave_cap: init_claimed,
+        spill_frontier_ram_cap: ram_cap,
+        next_id: init_next_id,
+        limiter: limiter_opt,
+        discovered,
+        sm_url_set,
+        blocked_seen: SeenUrlSet.new(),
+        external_set: SeenUrlSet.new(),
+        image_set: SeenUrlSet.new(),
+        pages: [],
+        edges: [],
+        hreflangs: [],
+        custom_matches: [],
+        redirects: [],
+        page_vitals: [],
+        spill_frontier: [],
+        blocked_linked_urls: [],
+        external_urls: [],
+        image_refs: [],
+    }
+
+    let auth_origin: Option<str> = .Some(seed_origin.clone())
+    let total_crawled = init_claimed
+    loop {
+        if state.claimed >= config.max_pages { break }
+        // Refill RAM frontier ring from disk-backed frontier_queue when empty
+        if state.front_idx >= state.frontier.len() {
+            state.frontier.clear()
+            state.front_idx = 0
+            let refilled = refill_frontier_chunk(mut db, FRONTIER_REFILL_CHUNK)?
+            if refilled.is_empty() { break }
+            for fq in refilled {
+                state.frontier.push(FrontierItem {
+                    url: fq.url.clone(),
+                    depth: if fq.depth < 0 { 0 } else { fq.depth.to_u64() },
+                    in_sitemap: fq.in_sitemap,
+                })
+            }
+        }
+
+        let target_wave = state.claimed + batch_size
+        state.wave_cap = if target_wave > config.max_pages { config.max_pages } else { target_wave }
+
+        let pool = std.sync.Shared.new_mutex<CrawlPoolState>(move state)
+        if worker_count == 1 {
+            crawl_worker_loop(pool, config, seed_host, auth_origin, ua_token, is_list_mode, robots_doc)
+        } else {
+            std.tasks.parallel_for(worker_count, { _ =>
+                crawl_worker_loop(pool, config, seed_host, auth_origin, ua_token, is_list_mode, robots_doc)
+            })
+        }
+
+        state = match std.sync.Shared.try_unwrap_mutex<CrawlPoolState>(move pool) {
+            .Ok(st) => st,
+            .Err(still) => {
+                std.sync.Shared.release_mutex(move still)
+                fail Error.internal("streaming crawl worker pool still held active references")
+            },
+        }
+
+        total_crawled += state.pages.len()
+        // Flush completed batch atomically to WAL SQLite & free batch memory immediately
+        let batch = StreamBatch {
+            pages: state.pages,
+            edges: state.edges,
+            hreflangs: state.hreflangs,
+            custom_matches: state.custom_matches,
+            redirects: state.redirects,
+            page_vitals: state.page_vitals,
+            spill_frontier: state.spill_frontier,
+        }
+        state.pages = []
+        state.edges = []
+        state.hreflangs = []
+        state.custom_matches = []
+        state.redirects = []
+        state.page_vitals = []
+        state.spill_frontier = []
+        flush_stream_batch(mut db, batch)?
+
+        // Compact RAM frontier prefix so dead slots never accumulate across waves
+        if state.front_idx > 0 {
+            let compacted: Vec<FrontierItem> = []
+            for fi in state.front_idx..state.frontier.len() {
+                compacted.push(state.frontier[fi].clone())
+            }
+            state.frontier = compacted
+            state.front_idx = 0
+        }
+    }
+
+    // Persist any remaining RAM frontier items to disk frontier_queue so --resume is 100% lossless
+    if state.front_idx < state.frontier.len() {
+        let rem_spill: Vec<FrontierQueueRecord> = []
+        for fi in state.front_idx..state.frontier.len() {
+            let it = state.frontier[fi]
+            rem_spill.push(FrontierQueueRecord {
+                url: it.url.clone(),
+                depth: it.depth.to_i64(),
+                in_sitemap: it.in_sitemap,
+            })
+        }
+        flush_stream_batch(mut db, StreamBatch { spill_frontier: rem_spill })?
+    }
+
+    let js_diffs = init_js_diffs
+    for jd in run_js_diff_sample_on_db(mut db, config, auth_origin)? {
+        js_diffs.push(jd)
+    }
+    run_vitals_sample_on_db(mut db, config, auth_origin)?
+    let llms_links = verify_llms_links_on_db(mut db, seed_origin, parsed_llms, config)?
+    let external_statuses = probe_external_urls(state.external_urls.view_of(), config)
+    let broken_images = probe_broken_images(state.image_refs.view_of(), config, auth_origin)
+
+    let pages_queued = count_frontier_on_disk(mut db)?
+    let pages_discovered = state.discovered.len()
+    let truncated = pages_queued > 0
+    let graph_usable = !is_list_mode && !truncated
+    let mode = if is_list_mode { CrawlMode.List } else { CrawlMode.Spider }
+
+    let (errs, warns, infos) = finalize_streamed_db(mut db, StreamFinalizeMeta {
+        target: seed.clone(),
+        seed_origin,
+        mode: mode.as_str(),
+        started_at_ns: started_ns,
+        finished_at_ns: std.sys.Clock.wall().ns,
+        status: "complete",
+        max_pages: config.max_pages,
+        pages_discovered,
+        pages_crawled: total_crawled,
+        pages_queued,
+        truncated,
+        graph_usable,
+        robots_txt_status: robots_status,
+        llms_txt_status: llms_status,
+        llms_txt_bytes: llms_bytes,
+        slow_page_ms: config.slow_page_ms.to_i64(),
+        large_html_bytes: config.large_html_bytes.to_i64(),
+        sitemaps,
+        sitemap_urls,
+        ai_bots,
+        js_diffs,
+        llms_links,
+        blocked_linked_urls: state.blocked_linked_urls,
+        external_statuses,
+        broken_images,
+    })?
+
+    McpCrawlSummary {
+        target: seed,
+        mode: mode.as_str(),
+        db_path: display_db_path.clone(),
+        status: "complete",
+        pages_discovered,
+        pages_crawled: total_crawled,
+        pages_queued,
+        truncated,
+        graph_usable,
+        robots_txt_status: robots_status,
+        llms_txt_status: llms_status,
+        error_issues: errs,
+        warn_issues: warns,
+        info_issues: infos,
+    }
+}

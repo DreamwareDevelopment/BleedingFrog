@@ -1,0 +1,269 @@
+/// Streaming CSS selector AST, parser, validator, and ancestor-stack matcher powering `--select`.
+///
+/// Supports tag, `.class`, `#id`, `[attr]`, `[attr=val]`, `>` direct-child combinator,
+/// descendant combinators, and `::attr(name)` attribute extraction with zero DOM tree allocation.
+namespace bleedingfrog
+
+/// User-configured CSS selector extraction rule (`--select name=selector`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct CssSelectorRule {
+    pub name: str
+    pub raw_selector: str
+}
+
+/// Matched text or attribute value emitted by a [[CssSelectorRule]].
+@derive(std.Eq, std.Show, std.Json)
+pub struct SelectorHit {
+    pub name: str
+    pub value: str
+}
+
+priv struct HtmlAttr {
+    name: str
+    value: str
+}
+
+priv struct SimpleSelector {
+    tag: Option<str>
+    id: Option<str>
+    classes: Vec<str>
+    attr_name: Option<str>
+    attr_val: Option<str>
+}
+
+priv struct SelectorStep {
+    sel: SimpleSelector
+    direct_child: bool
+}
+
+priv struct ParsedSelector {
+    name: str
+    steps: Vec<SelectorStep>
+    extract_attr: Option<str>
+}
+
+priv struct AncestorFrame {
+    tag: str
+    id: str
+    classes: Vec<str>
+    attrs: Vec<HtmlAttr>
+}
+
+priv struct ActiveSelectorCapture {
+    rule_name: str
+    tag_depth: u64
+    buf: std.bytes.Bytes
+}
+
+priv fn find_attr(attrs: [HtmlAttr], want: str) -> Option<str> {
+    for a in attrs {
+        if a.name == want {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn split_classes(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let bytes: [u8] = raw
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if is_ascii_ws(b) {
+            if !cur.is_empty() {
+                out.push(ascii_lower(cur.to_str() ?? ""))
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if !cur.is_empty() {
+        out.push(ascii_lower(cur.to_str() ?? ""))
+    }
+    out
+}
+
+priv fn parse_simple_selector(token: str) -> Option<SimpleSelector> {
+    let s = token.trim()
+    if s.is_empty() { return .None }
+    let tag: Option<str> = .None
+    let id: Option<str> = .None
+    let classes: Vec<str> = []
+    let attr_name: Option<str> = .None
+    let attr_val: Option<str> = .None
+
+    let bytes: [u8] = s
+    let n = bytes.len
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == '.' {
+            i += 1
+            let st = i
+            while i < n && bytes[i] != '.' && bytes[i] != '#' && bytes[i] != '[' { i += 1 }
+            if i > st { classes.push(ascii_lower(s[st..i].clone())) }
+        } else if b == '#' {
+            i += 1
+            let st = i
+            while i < n && bytes[i] != '.' && bytes[i] != '#' && bytes[i] != '[' { i += 1 }
+            if i > st { id = .Some(ascii_lower(s[st..i].clone())) }
+        } else if b == '[' {
+            i += 1
+            let st = i
+            while i < n && bytes[i] != ']' { i += 1 }
+            let inner = s[st..i].trim()
+            if i < n && bytes[i] == ']' { i += 1 }
+            let eq = inner.find("=") catch { std.NotFound {} => inner.len() }
+            if eq < inner.len() {
+                attr_name = .Some(ascii_lower(inner[0..eq].trim()))
+                let rv = inner[(eq + 1)..inner.len()].trim()
+                let unq = if rv.len() >= 2 && ((rv.byte(0) == '"' && rv.byte(rv.len() - 1) == '"') ||
+                    (rv.byte(0) == '\'' && rv.byte(rv.len() - 1) == '\'')) {
+                    rv[1..(rv.len() - 1)].clone()
+                } else {
+                    rv
+                }
+                attr_val = .Some(unq)
+            } else if !inner.is_empty() {
+                attr_name = .Some(ascii_lower(inner))
+            }
+        } else {
+            let st = i
+            while i < n && bytes[i] != '.' && bytes[i] != '#' && bytes[i] != '[' { i += 1 }
+            if i > st {
+                let t = ascii_lower(s[st..i].clone())
+                if t != "*" { tag = .Some(t) }
+            }
+        }
+    }
+    .Some(SimpleSelector { tag, id, classes, attr_name, attr_val })
+}
+
+priv fn parse_css_selector(name: str, raw: str) -> Option<ParsedSelector> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let extract_attr: Option<str> = .None
+    let sel_part = trimmed.clone()
+
+    let pseudo = trimmed.find("::attr(") catch { std.NotFound {} => trimmed.len() }
+    if pseudo < trimmed.len() && trimmed.ends_with(")") {
+        let aname = ascii_lower(trimmed[(pseudo + 7)..(trimmed.len() - 1)].trim())
+        if !aname.is_empty() {
+            extract_attr = .Some(aname)
+            sel_part = trimmed[0..pseudo].trim()
+        }
+    }
+
+    let toks: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_bracket = false
+    let sbytes: [u8] = sel_part
+    for i in 0..sbytes.len {
+        let b = sbytes[i]
+        if b == '[' { in_bracket = true; cur.push_byte(b) }
+        else if b == ']' { in_bracket = false; cur.push_byte(b) }
+        else if !in_bracket && b == '>' {
+            if !cur.is_empty() { toks.push(cur.to_str() ?? ""); cur.clear() }
+            toks.push(">")
+        } else if !in_bracket && is_ascii_ws(b) {
+            if !cur.is_empty() { toks.push(cur.to_str() ?? ""); cur.clear() }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if !cur.is_empty() { toks.push(cur.to_str() ?? "") }
+
+    let steps: Vec<SelectorStep> = []
+    let next_direct = false
+    for tok in toks {
+        if tok == ">" {
+            next_direct = true
+        } else {
+            if parse_simple_selector(tok) is .Some(ss) {
+                steps.push(SelectorStep { sel: ss, direct_child: next_direct })
+                next_direct = false
+            }
+        }
+    }
+    if steps.is_empty() { return .None }
+    .Some(ParsedSelector { name: name.clone(), steps, extract_attr })
+}
+
+/// Returns `true` when `raw` parses as a non-empty supported CSS selector expression.
+pub fn validate_css_selector(raw: str) -> bool {
+    parse_css_selector("check", raw) is .Some(_)
+}
+
+priv fn simple_matches(sel: SimpleSelector, tag: str, id: str, classes: [str], attrs: [HtmlAttr]) -> bool {
+    if sel.tag is .Some(t) {
+        if t != tag { return false }
+    }
+    if sel.id is .Some(want_id) {
+        if want_id != id { return false }
+    }
+    for cls in sel.classes {
+        let found = for c in classes {
+            if c == cls { break true }
+        } else {
+            false
+        }
+        if !found { return false }
+    }
+    if sel.attr_name is .Some(an) {
+        match find_attr(attrs, an) {
+            .None => return false,
+            .Some(actual) => {
+                if sel.attr_val is .Some(want_v) {
+                    if actual != want_v { return false }
+                }
+            },
+        }
+    }
+    true
+}
+
+priv fn selector_matches_stack(
+    ps: ParsedSelector,
+    ancestors: [AncestorFrame],
+    cur_tag: str,
+    cur_id: str,
+    cur_classes: [str],
+    cur_attrs: [HtmlAttr],
+) -> bool {
+    let slen = ps.steps.len()
+    if slen == 0 { return false }
+    if !simple_matches(ps.steps[slen - 1].sel, cur_tag, cur_id, cur_classes, cur_attrs) {
+        return false
+    }
+    if slen == 1 { return true }
+
+    let step_idx = slen - 1
+    let anc_idx = ancestors.len
+    while step_idx > 0 {
+        let need_direct = ps.steps[step_idx].direct_child
+        let target_sel = ps.steps[step_idx - 1].sel
+        if anc_idx == 0 { return false }
+        if need_direct {
+            anc_idx -= 1
+            let af = ancestors[anc_idx]
+            if !simple_matches(target_sel, af.tag, af.id, af.classes.view_of(), af.attrs.view_of()) {
+                return false
+            }
+        } else {
+            let matched_anc = false
+            while anc_idx > 0 {
+                anc_idx -= 1
+                let af = ancestors[anc_idx]
+                if simple_matches(target_sel, af.tag, af.id, af.classes.view_of(), af.attrs.view_of()) {
+                    matched_anc = true
+                    break
+                }
+            }
+            if !matched_anc { return false }
+        }
+        step_idx -= 1
+    }
+    true
+}

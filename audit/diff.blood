@@ -1,0 +1,290 @@
+/// Issues loader (with `--no-page-text` scrubbing), SARIF 2.1.0 CI formatter,
+/// and cross-snapshot deploy regression diff engine.
+namespace bleedingfrog
+
+/// Per-rule issue aggregate included in [[IssuesReport]].
+@derive(std.Eq, std.Show, std.Json)
+pub struct IssueSummaryCount {
+    pub code: str
+    pub severity: str
+    pub count: i64
+}
+
+/// Filtered issues report loaded from a saved SQLite snapshot.
+@derive(std.Eq, std.Show, std.Json)
+pub struct IssuesReport {
+    pub target: str
+    pub pages_crawled: i64
+    pub graph_usable: bool
+    pub error_count: i64
+    pub warn_count: i64
+    pub info_count: i64
+    pub by_code: Vec<IssueSummaryCount>
+    pub issues: Vec<IssueRecord>
+}
+
+/// HTTP status code delta between two crawl snapshots for a single URL.
+@derive(std.Eq, std.Show, std.Json)
+pub struct StatusChange {
+    pub url: str
+    pub old_status: i64
+    pub new_status: i64
+}
+
+/// Deploy regression diff between an old baseline `.db` and a new candidate `.db`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DiffReport {
+    pub old_db: str
+    pub new_db: str
+    pub old_pages: i64
+    pub new_pages: i64
+    pub added_urls: Vec<str>
+    pub removed_urls: Vec<str>
+    pub status_changes: Vec<StatusChange>
+    pub new_errors: Vec<str>
+    pub new_noindex: Vec<str>
+    pub canonical_changes: Vec<str>
+    pub lost_schema: Vec<str>
+    pub title_changed_urls: Vec<str>
+    pub old_error_issues: i64
+    pub new_error_issues: i64
+    pub old_warn_issues: i64
+    pub new_warn_issues: i64
+    pub has_regressions: bool
+}
+
+priv fn redact_issue_detail(code: str, detail_json: str) -> str {
+    if code == "custom.grep_match" || code == "geo.llms_txt_broken_link" ||
+        code == "hreflang.invalid_code" || code == "http.fetch_error" || code == "http.tls12_only" {
+        return "{\"redacted\":true}"
+    }
+    detail_json.clone()
+}
+
+/// Load and filter audit issues from `db_path`, honoring `--no-page-text` redaction.
+pub fn load_issues_report(
+    db_path: str,
+    severity_filter: Option<str>,
+    code_filter: Option<str>,
+    limit: u64,
+    no_page_text: bool,
+) -> IssuesReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let target = read_meta(mut db, "target")? ?? ""
+    let pages_str = read_meta(mut db, "pages_crawled")? ?? "0"
+    let pages_crawled = std.num.parse_i64(pages_str) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    let graph_usable = (read_meta(mut db, "graph_usable")? ?? "0") == "1"
+
+    let rs_all = db.query("SELECT code, severity, page_id, url, detail_json FROM issues ORDER BY id ASC;")?
+    let error_count: i64 = 0
+    let warn_count: i64 = 0
+    let info_count: i64 = 0
+    let code_counts: Map<str, (str, i64)> = Map.new()
+    let filtered: Vec<IssueRecord> = []
+
+    for row in rs_all.rows {
+        let code = cell_str(row, 0)
+        let sev = cell_str(row, 1)
+        let pid = cell_opt_i64(row, 2)
+        let url = cell_opt_str(row, 3)
+        let raw_detail = cell_str(row, 4)
+        let detail = if no_page_text { redact_issue_detail(code, raw_detail) } else { raw_detail }
+
+        match Severity.from_str(sev) {
+            .Some(.Error) => { error_count += 1 },
+            .Some(.Warn) => { warn_count += 1 },
+            _ => { info_count += 1 },
+        }
+
+        let prev_n = match code_counts.lookup(code) {
+            .Some((_, c)) => c,
+            .None => 0,
+        }
+        code_counts.insert(code.clone(), (sev.clone(), prev_n + 1))
+
+        let sev_ok = match severity_filter {
+            .Some(sf) => sev == sf,
+            .None => true,
+        }
+        let code_ok = match code_filter {
+            .Some(cf) => code == cf,
+            .None => true,
+        }
+        if sev_ok && code_ok && (limit == 0 || filtered.len() < limit) {
+            filtered.push(IssueRecord {
+                code,
+                severity: sev,
+                page_id: pid,
+                url,
+                detail_json: detail,
+            })
+        }
+    }
+
+    let by_code: Vec<IssueSummaryCount> = []
+    for k in code_counts.keys_view() {
+        if code_counts.lookup(k) is .Some((sev, cnt)) {
+            by_code.push(IssueSummaryCount { code: k.clone(), severity: sev, count: cnt })
+        }
+    }
+
+    IssuesReport {
+        target,
+        pages_crawled,
+        graph_usable,
+        error_count,
+        warn_count,
+        info_count,
+        by_code,
+        issues: filtered,
+    }
+}
+
+/// Format an [[IssuesReport]] as valid SARIF 2.1.0 JSON for GitHub Code Scanning and CI gates.
+pub fn format_issues_sarif(report: IssuesReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(report.issues.len() * 200 + 1024)
+    out.push_str("{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"Bleeding Frog\",\"version\":")
+    std.json.push_str(mut out, TOOL_VERSION)
+    out.push_str(",\"informationUri\":\"https://github.com/DreamwareDevelopment/BleedingFrog\",\"rules\":[")
+    for i in 0..report.by_code.len() {
+        if i > 0 { out.push_byte(',') }
+        let bc = report.by_code[i]
+        let lvl = (Severity.from_str(bc.severity) ?? .Info).sarif_level()
+        let desc = issue_recommendation(bc.code, "site", bc.count)
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, bc.code)
+        out.push_str(",\"shortDescription\":{\"text\":")
+        std.json.push_str(mut out, desc)
+        out.push_str("},\"defaultConfiguration\":{\"level\":\"")
+        out.push_str(lvl)
+        out.push_str("\"}}")
+    }
+    out.push_str("]}},\"results\":[")
+    for i in 0..report.issues.len() {
+        if i > 0 { out.push_byte(',') }
+        let iss = report.issues[i]
+        let lvl = (Severity.from_str(iss.severity) ?? .Info).sarif_level()
+        let uri = iss.url ?? report.target
+        let msg = "${iss.code} on $uri ${iss.detail_json}"
+        out.push_str("{\"ruleId\":")
+        std.json.push_str(mut out, iss.code)
+        out.push_str(",\"level\":\"")
+        out.push_str(lvl)
+        out.push_str("\",\"message\":{\"text\":")
+        std.json.push_str(mut out, msg)
+        out.push_str("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":")
+        std.json.push_str(mut out, uri)
+        out.push_str("}}}]}")
+    }
+    out.push_str("]}]}")
+    out.to_str() ?? "{}"
+}
+
+priv struct DiffPageMini {
+    status: i64
+    indexable: bool
+    canonical: Option<str>
+    has_schema: bool
+    title: Option<str>
+}
+
+priv fn load_diff_pages(db_path: str) -> (Map<str, DiffPageMini>, i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query("SELECT url, status, indexable, canonical, has_schema, title FROM pages;")?
+    let out: Map<str, DiffPageMini> = Map.new()
+    for r in rs.rows {
+        let u = cell_str(r, 0)
+        out.insert(u, DiffPageMini {
+            status: cell_i64(r, 1),
+            indexable: cell_i64(r, 2) == 1,
+            canonical: cell_opt_str(r, 3),
+            has_schema: cell_i64(r, 4) == 1,
+            title: cell_opt_str(r, 5),
+        })
+    }
+    let rs_iss = db.query("SELECT severity, count(*) FROM issues GROUP BY severity;")?
+    let errs: i64 = 0
+    let warns: i64 = 0
+    for r in rs_iss.rows {
+        let sev = cell_str(r, 0)
+        let cnt = cell_i64(r, 1)
+        if sev == Severity.Error.as_str() { errs = cnt }
+        else if sev == Severity.Warn.as_str() { warns = cnt }
+    }
+    (out, errs, warns)
+}
+
+/// Compute SEO, GEO, schema, indexability, and HTTP status regressions between `old_db` and `new_db`.
+pub fn diff_snapshots(old_db: str, new_db: str) -> DiffReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (old_map, old_errs, old_warns) = load_diff_pages(old_db)?
+    let (new_map, new_errs, new_warns) = load_diff_pages(new_db)?
+
+    let added_urls = [u.clone() for u in new_map.keys_view() if !old_map.contains(u)]
+    let removed_urls: Vec<str> = []
+    let status_changes: Vec<StatusChange> = []
+    let new_errors: Vec<str> = []
+    let new_noindex: Vec<str> = []
+    let canonical_changes: Vec<str> = []
+    let lost_schema: Vec<str> = []
+    let title_changed_urls: Vec<str> = []
+
+    for u in old_map.keys_view() {
+        match new_map.lookup(u) {
+            .None => removed_urls.push(u.clone()),
+            .Some(np) => {
+                if old_map.lookup(u) is .Some(op) {
+                    if op.status != np.status {
+                        status_changes.push(StatusChange {
+                            url: u.clone(),
+                            old_status: op.status,
+                            new_status: np.status,
+                        })
+                        if (op.status >= 200 && op.status < 300) && (np.status == 0 || np.status >= 400) {
+                            new_errors.push(u.clone())
+                        }
+                    }
+                    if op.indexable && !np.indexable {
+                        new_noindex.push(u.clone())
+                    }
+                    if op.canonical != np.canonical {
+                        canonical_changes.push(u.clone())
+                    }
+                    if op.has_schema && !np.has_schema {
+                        lost_schema.push(u.clone())
+                    }
+                    if op.title != np.title {
+                        title_changed_urls.push(u.clone())
+                    }
+                }
+            },
+        }
+    }
+
+    let has_regressions = !new_errors.is_empty() || !new_noindex.is_empty() || !lost_schema.is_empty()
+
+    DiffReport {
+        old_db: old_db.clone(),
+        new_db: new_db.clone(),
+        old_pages: old_map.len().to_i64(),
+        new_pages: new_map.len().to_i64(),
+        added_urls,
+        removed_urls,
+        status_changes,
+        new_errors,
+        new_noindex,
+        canonical_changes,
+        lost_schema,
+        title_changed_urls,
+        old_error_issues: old_errs,
+        new_error_issues: new_errs,
+        old_warn_issues: old_warns,
+        new_warn_issues: new_warns,
+        has_regressions,
+    }
+}

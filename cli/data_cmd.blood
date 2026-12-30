@@ -1,0 +1,303 @@
+/// CLI snapshot data & CI subcommands (`issues`, `diff`, `graph`, `query`, `export`).
+namespace bleedingfrog
+
+priv fn cmd_issues(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let db_path = ""
+    let sev_filter: Option<str> = .None
+    let code_filter: Option<str> = .None
+    let limit: u64 = 200
+    let fmt = IssuesFormat.Text
+    let no_page_text = false
+    let fail_on = FailOnLevel.None
+
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--severity" && i + 1 < args.len {
+            sev_filter = .Some(ascii_lower(args[i + 1]))
+            i += 2
+        } else if a == "--code" && i + 1 < args.len {
+            code_filter = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--limit" && i + 1 < args.len {
+            limit = parse_u64_flag(a, args[i + 1]) catch {
+                Error { message, .. } => { std.sys.Stdio.eprintln(message); return ExitCode.Usage }
+            }
+            i += 2
+        } else if a == "--format" && i + 1 < args.len {
+            fmt = IssuesFormat.from_str(args[i + 1]) ?? {
+                std.sys.Stdio.eprintln("invalid --format '${args[i + 1]}' (use text|json|sarif)")
+                return ExitCode.Usage
+            }
+            i += 2
+        } else if a == "--fail-on" && i + 1 < args.len {
+            fail_on = FailOnLevel.from_str(args[i + 1]) ?? {
+                std.sys.Stdio.eprintln("invalid --fail-on (use none|error|warn)")
+                return ExitCode.Usage
+            }
+            i += 2
+        } else if a == "--json" {
+            fmt = .Json
+            i += 1
+        } else if a == "--no-page-text" {
+            no_page_text = true
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("unknown flag: $a")
+            return ExitCode.Usage
+        } else if db_path.is_empty() {
+            db_path = a.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("unexpected arg: $a")
+            return ExitCode.Usage
+        }
+    }
+    if db_path.is_empty() {
+        std.sys.Stdio.eprintln("usage: bleedingfrog issues <DB> [--format text|json|sarif] [OPTIONS]")
+        return ExitCode.Usage
+    }
+
+    let rep = load_issues_report(db_path, sev_filter, code_filter, limit, no_page_text) catch {
+        err => { std.sys.Stdio.eprintln("error: could not open crawl DB '$db_path': ${std.text.show(err)}"); return ExitCode.StorageError }
+    }
+
+    match fmt {
+        .Sarif => std.sys.Stdio.write_out("${format_issues_sarif(rep)}\n")?,
+        .Json => std.sys.Stdio.write_out("${std.json.encode(rep)}\n")?,
+        .Text => {
+            std.sys.Stdio.write_out("Issues for ${rep.target} (${rep.pages_crawled} pages, graph_usable=${rep.graph_usable})\n")?
+            std.sys.Stdio.write_out("Totals: ${rep.error_count} error, ${rep.warn_count} warn, ${rep.info_count} info\n")?
+            for bc in rep.by_code {
+                std.sys.Stdio.write_out("  [${bc.severity}] ${bc.code}: ${bc.count}\n")?
+            }
+            std.sys.Stdio.write_out("\nDetails (showing ${rep.issues.len()}):\n")?
+            for iss in rep.issues {
+                let u = iss.url ?? "-"
+                std.sys.Stdio.write_out("  [${iss.severity}] ${iss.code} | $u | ${iss.detail_json}\n")?
+            }
+        },
+    }
+
+    if fail_on.is_tripped(rep.error_count, rep.warn_count) {
+        return ExitCode.GateFailed
+    }
+    ExitCode.Ok
+}
+
+priv fn cmd_diff(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let old_db = ""
+    let new_db = ""
+    let emit_json = false
+    let fail_on_reg = false
+
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--json" {
+            emit_json = true
+            i += 1
+        } else if a == "--fail-on-regression" {
+            fail_on_reg = true
+            i += 1
+        } else if a == "--no-page-text" {
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("unknown flag: $a")
+            return ExitCode.Usage
+        } else if old_db.is_empty() {
+            old_db = a.clone()
+            i += 1
+        } else if new_db.is_empty() {
+            new_db = a.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("unexpected arg: $a")
+            return ExitCode.Usage
+        }
+    }
+    if old_db.is_empty() || new_db.is_empty() {
+        std.sys.Stdio.eprintln("usage: bleedingfrog diff <OLD.db> <NEW.db> [--json] [--fail-on-regression]")
+        return ExitCode.Usage
+    }
+
+    let rep = diff_snapshots(old_db, new_db) catch {
+        err => { std.sys.Stdio.eprintln("error: could not open diff DBs: ${std.text.show(err)}"); return ExitCode.StorageError }
+    }
+
+    if emit_json {
+        std.sys.Stdio.write_out("${std.json.encode(rep)}\n")?
+    } else {
+        std.sys.Stdio.write_out("Crawl Diff: $old_db (${rep.old_pages}p) -> $new_db (${rep.new_pages}p)\n")?
+        std.sys.Stdio.write_out("  Added URLs:        ${rep.added_urls.len()}\n")?
+        std.sys.Stdio.write_out("  Removed URLs:      ${rep.removed_urls.len()}\n")?
+        std.sys.Stdio.write_out("  Status changes:    ${rep.status_changes.len()} (new errors: ${rep.new_errors.len()})\n")?
+        std.sys.Stdio.write_out("  New noindex:       ${rep.new_noindex.len()}\n")?
+        std.sys.Stdio.write_out("  Canonical changes: ${rep.canonical_changes.len()}\n")?
+        std.sys.Stdio.write_out("  Lost JSON-LD:      ${rep.lost_schema.len()}\n")?
+        std.sys.Stdio.write_out("  Title changes:     ${rep.title_changed_urls.len()}\n")?
+        std.sys.Stdio.write_out("  Issues delta:      errors ${rep.old_error_issues}->${rep.new_error_issues}, warns ${rep.old_warn_issues}->${rep.new_warn_issues}\n")?
+        std.sys.Stdio.write_out("  Regressions:       ${rep.has_regressions}\n")?
+    }
+
+    if fail_on_reg && rep.has_regressions { return ExitCode.GateFailed }
+    ExitCode.Ok
+}
+
+priv fn cmd_graph(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let db_path = ""
+    let top_n: u64 = 20
+    let emit_json = false
+
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--top" && i + 1 < args.len {
+            top_n = parse_u64_flag(a, args[i + 1]) catch {
+                Error { message, .. } => { std.sys.Stdio.eprintln(message); return ExitCode.Usage }
+            }
+            i += 2
+        } else if a == "--json" {
+            emit_json = true
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("unknown flag: $a")
+            return ExitCode.Usage
+        } else if db_path.is_empty() {
+            db_path = a.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("unexpected arg: $a")
+            return ExitCode.Usage
+        }
+    }
+    if db_path.is_empty() {
+        std.sys.Stdio.eprintln("usage: bleedingfrog graph <DB> [--top N] [--json]")
+        return ExitCode.Usage
+    }
+
+    let rep = compute_graph_report(db_path, top_n) catch {
+        err => { std.sys.Stdio.eprintln("error: could not open crawl DB '$db_path': ${std.text.show(err)}"); return ExitCode.StorageError }
+    }
+
+    if emit_json {
+        std.sys.Stdio.write_out("${std.json.encode(rep)}\n")?
+    } else {
+        std.sys.Stdio.write_out("Link Graph: ${rep.target} (${rep.pages_crawled} pages, graph_usable=${rep.graph_usable})\n")?
+        std.sys.Stdio.write_out("  Edges:     ${rep.internal_edges} internal, ${rep.external_edges} external\n")?
+        std.sys.Stdio.write_out("  Reachable: ${rep.reachable_from_seed}/${rep.pages_crawled} from seed\n")?
+        std.sys.Stdio.write_out("  SCCs:      ${rep.scc_count} total (${rep.non_trivial_sccs} cycles)\n")?
+        std.sys.Stdio.write_out("  Orphans:   ${rep.orphan_count}\n")?
+        std.sys.Stdio.write_out("  Depths:   ")?
+        for b in rep.depth_histogram {
+            std.sys.Stdio.write_out(" d${b.depth}=${b.count}")?
+        }
+        std.sys.Stdio.write_out("\n\nTop pages by PageRank (bp = PR * 10000):\n")?
+        for tp in rep.top_pages {
+            std.sys.Stdio.write_out("  pr=${tp.pagerank_bp}bp in=${tp.inbound} out=${tp.outbound} d=${tp.depth} | ${tp.url}\n")?
+        }
+    }
+    ExitCode.Ok
+}
+
+priv fn cmd_query(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let db_path = ""
+    let sql = ""
+    let as_tsv = false
+
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--tsv" {
+            as_tsv = true
+            i += 1
+        } else if a == "--json" {
+            as_tsv = false
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("unknown flag: $a")
+            return ExitCode.Usage
+        } else if db_path.is_empty() {
+            db_path = a.clone()
+            i += 1
+        } else if sql.is_empty() {
+            sql = a.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("unexpected arg: $a")
+            return ExitCode.Usage
+        }
+    }
+    if db_path.is_empty() || sql.is_empty() {
+        std.sys.Stdio.eprintln("usage: bleedingfrog query <DB> \"<SQL>\" [--json | --tsv]")
+        return ExitCode.Usage
+    }
+
+    if as_tsv {
+        let out = query_db_tsv(db_path, sql) catch {
+            err => { std.sys.Stdio.eprintln("SQL error on '$db_path': ${std.text.show(err)}"); return ExitCode.StorageError }
+        }
+        std.sys.Stdio.write_out(out)?
+    } else {
+        let out = query_db_json(db_path, sql) catch {
+            err => { std.sys.Stdio.eprintln("SQL error on '$db_path': ${std.text.show(err)}"); return ExitCode.StorageError }
+        }
+        std.sys.Stdio.write_out("$out\n")?
+    }
+    ExitCode.Ok
+}
+
+priv fn cmd_export(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let db_path = ""
+    let table = "pages"
+    let fmt = ExportFormat.Csv
+    let out_file: Option<str> = .None
+    let no_page_text = false
+
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--table" && i + 1 < args.len {
+            table = ascii_lower(args[i + 1])
+            i += 2
+        } else if a == "--format" && i + 1 < args.len {
+            fmt = ExportFormat.from_str(args[i + 1]) ?? {
+                std.sys.Stdio.eprintln("invalid --format '${args[i + 1]}' (use csv|jsonl)")
+                return ExitCode.Usage
+            }
+            i += 2
+        } else if (a == "-o" || a == "--out") && i + 1 < args.len {
+            out_file = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--no-page-text" {
+            no_page_text = true
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("unknown flag: $a")
+            return ExitCode.Usage
+        } else if db_path.is_empty() {
+            db_path = a.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("unexpected arg: $a")
+            return ExitCode.Usage
+        }
+    }
+    if db_path.is_empty() {
+        std.sys.Stdio.eprintln("usage: bleedingfrog export <DB> [--table pages|issues|edges|redirects|hreflangs|custom|llms_links] [--format csv|jsonl] [-o FILE] [--no-page-text]")
+        return ExitCode.Usage
+    }
+
+    let content = match fmt {
+        .Jsonl => export_table_jsonl(db_path, table, no_page_text) catch {
+            Error { message, .. } => { std.sys.Stdio.eprintln(message); return ExitCode.Usage }
+            err => { std.sys.Stdio.eprintln("export error: ${std.text.show(err)}"); return ExitCode.StorageError }
+        },
+        .Csv => export_table_csv(db_path, table, no_page_text) catch {
+            Error { message, .. } => { std.sys.Stdio.eprintln(message); return ExitCode.Usage }
+            err => { std.sys.Stdio.eprintln("export error: ${std.text.show(err)}"); return ExitCode.StorageError }
+        },
+    }
+
+    write_or_stdout(out_file, content)?
+}

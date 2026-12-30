@@ -1,0 +1,105 @@
+/// CLI subcommand `bleedingfrog enrich <DB>` joining PSI/CrUX, GSC, GA4, and Ahrefs data.
+namespace bleedingfrog
+
+priv fn cmd_enrich(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
+    let db_path = ""
+    let config = EnrichConfig {}
+    let emit_json = false
+
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--psi" {
+            config.run_psi = true
+            i += 1
+        } else if a == "--psi-key" && i + 1 < args.len {
+            config.psi_api_key = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--psi-strategy" && i + 1 < args.len {
+            config.psi_strategy = args[i + 1].clone()
+            i += 2
+        } else if a == "--psi-limit" && i + 1 < args.len {
+            config.psi_limit = parse_u64_flag(a, args[i + 1]) catch {
+                Error { message, .. } => { std.sys.Stdio.eprintln(message); return ExitCode.Usage }
+            }
+            i += 2
+        } else if a == "--gsc-site" && i + 1 < args.len {
+            config.gsc_site = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--gsc-token" && i + 1 < args.len {
+            config.gsc_token = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--gsc-csv" && i + 1 < args.len {
+            config.gsc_csv = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--ga4-property" && i + 1 < args.len {
+            config.ga4_property = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--ga4-token" && i + 1 < args.len {
+            config.ga4_token = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--ga4-csv" && i + 1 < args.len {
+            config.ga4_csv = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--ahrefs-target" && i + 1 < args.len {
+            config.ahrefs_target = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--ahrefs-token" && i + 1 < args.len {
+            config.ahrefs_token = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--ahrefs-csv" && i + 1 < args.len {
+            config.ahrefs_csv = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--days" && i + 1 < args.len {
+            config.days = parse_u64_flag(a, args[i + 1]) catch {
+                Error { message, .. } => { std.sys.Stdio.eprintln(message); return ExitCode.Usage }
+            }
+            i += 2
+        } else if a == "--json" {
+            emit_json = true
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("unknown flag: $a")
+            return ExitCode.Usage
+        } else if db_path.is_empty() {
+            db_path = a.clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("unexpected arg: $a")
+            return ExitCode.Usage
+        }
+    }
+
+    if db_path.is_empty() {
+        std.sys.Stdio.eprintln("usage: bleedingfrog enrich <DB> [--psi] [--gsc-site ...|--gsc-csv ...] [--ga4-property ...|--ga4-csv ...] [--ahrefs-target ...|--ahrefs-csv ...] [--json]")
+        return ExitCode.Usage
+    }
+    apply_enrich_env_defaults(mut config)
+
+    let rcfg = http.ClientReactorConfig {
+        allow_http: false,
+        allow_private_ips: false,
+    }
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(rcfg),
+        http.Client.Decompress(16_777_216),
+        http.Client.DefaultHeader("User-Agent", "BleedingFrog/${TOOL_VERSION}"),
+    } {
+        let sum = enrich_crawl_db(db_path, config) catch {
+            Error { message, .. } => { std.sys.Stdio.eprintln("error: $message"); return ExitCode.Usage }
+            err => { std.sys.Stdio.eprintln("error: failed to enrich '$db_path': ${std.text.show(err)}"); return ExitCode.StorageError }
+        }
+        if emit_json {
+            std.sys.Stdio.write_out("${std.json.encode(sum)}\n")?
+        } else {
+            std.sys.Stdio.write_out("Bleeding Frog enrichment complete: ${sum.db_path}\n")?
+            std.sys.Stdio.write_out("  Enriched pages: ${sum.pages_enriched} (PSI/CrUX=${sum.psi_pages}, GSC=${sum.gsc_matched}, GA4=${sum.ga4_matched}, Ahrefs=${sum.ahrefs_matched})\n")?
+            std.sys.Stdio.write_out("  CWV issues:     ${sum.cwv_issues_added}\n")?
+            for w in sum.warnings {
+                std.sys.Stdio.eprintln("  warn: $w")
+            }
+        }
+        ExitCode.Ok
+    }
+}

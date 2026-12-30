@@ -1,0 +1,166 @@
+/// Shared CLI parsing helpers, output writers, severity counter, and usage help text.
+namespace bleedingfrog
+
+priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("""
+Bleeding Frog v${TOOL_VERSION} — headless site intelligence engine, SEO+GEO auditor & graph crawler in Blood.
+
+USAGE:
+  bleedingfrog <COMMAND> [OPTIONS]
+
+COMMANDS:
+  crawl [URL]             Crawl a site, URL list, or --resume snapshot into streaming SQLite (.db)
+  enrich <DB>             Enrich snapshot with PSI/CrUX CWV, GSC, GA4, and Ahrefs (live API or CSV)
+  triage <DB>             Collapse raw issues into PageRank x traffic-weighted root-cause fix clusters
+  score <DB>              Compute 5-axis 0-100 Site Health & GEO Scorecard + p50/p95/p99 latency
+  report <DB>             Generate an executive Markdown + Mermaid architecture, triage & CWV report
+  link-ops <DB>           Recommend high-ROI internal links from top-PageRank donors to orphan/deep pages
+  issues <DB>             List/filter issues in text, JSON, or SARIF 2.1.0 (`--format sarif`)
+  diff <OLD.db> <NEW.db>  Detect SEO/GEO/schema/status regressions between two snapshots
+  graph <DB>              Compute packed-CSR PageRank, click-depth histogram, Tarjan SCCs, and orphans
+  query <DB> "<SQL>"      Run a read-only SQL query against a crawl snapshot (--json | --tsv)
+  export <DB>             Export tables (pages, issues, edges, vitals, enrichments, ...) to CSV/JSONL
+  sitemap <DB>            Generate a clean XML sitemap from crawled 200 indexable self-canonical pages
+  llms-txt <DB>           Synthesize a ready-to-publish llmstxt.org `/llms.txt` ranked by PageRank
+  ai-access <URL>         Check robots.txt AI-bot access (GPTBot/ClaudeBot/etc.) & parsed llms.txt
+  mcp                     Run stdio MCP server (12 tools) for coding agents
+  version                 Print version
+  help                    Show this help
+
+CRAWL OPTIONS:
+  -o, --out <FILE.db>        Output SQLite path (default: ./crawl.db; streamed in WAL batches)
+  --resume <OLD.db>          Resume an interrupted/truncated crawl from its saved frontier_queue
+  --urls-file <PATH>         List Mode: crawl explicit newline-separated URLs from file
+  --url <URL>                List Mode: add explicit URL (repeatable)
+  --max-pages <N>            Hard crawl page cap, >= 1 (default: 500)
+  --max-depth <N>            Max BFS click depth (default: 10)
+  -j, --concurrency <N>      Concurrent workers, 1..64 (default: 16)
+  --batch-size <N>           Streaming WAL flush wave size in pages (default: 250)
+  --delay-ms <MS>            Minimum per-host spacing in ms (default: 200)
+  --timeout-ms <MS>          Per-request timeout in ms (default: 15000)
+  --retries <N>              Transient retries for 429/502/503/504/timeouts (default: 2)
+  --slow-ms <MS>             Slow-page latency warning threshold in ms (default: 2000)
+  --max-bytes <N>            Max response body bytes (default: 4194304)
+  --user-agent <UA>          Custom User-Agent header
+  -H, --header <Name: Val>   Custom HTTP request header (repeatable)
+  -b, --cookie <Name=Val>    Seed RFC 6265 cookie into shared CookieJar (repeatable)
+  --cookie-file <PATH>       Load cookies (Netscape cookies.txt, JSON, or name=value lines)
+  --cookie-jar <PATH>        Read & persist updated session cookies as JSON
+  --bearer <TOKEN>           Attach origin-scoped Authorization: Bearer (env: BLEEDINGFROG_BEARER_TOKEN)
+  --basic-auth <USER:PASS>   Attach origin-scoped Authorization: Basic (env: BLEEDINGFROG_BASIC_AUTH)
+  --login-url <URL>          Pre-crawl authenticated POST endpoint (captures Set-Cookie into jar)
+  --login-body <BODY>        POST payload for --login-url
+  --login-content-type <CT>  Content-Type for --login-url (default: application/x-www-form-urlencoded)
+  --proxy <URL>              HTTP, HTTPS, or SOCKS5 proxy (fail-closed; env: BLEEDINGFROG_PROXY)
+  --no-proxy <HOSTS>         Comma-separated hosts/suffixes bypassing --proxy
+  --subdomains               Include sibling subdomains of the seed host
+  --include <REGEX>          Only crawl URLs matching at least one include regex (repeatable)
+  --exclude <REGEX>          Skip URLs matching any exclude regex (repeatable)
+  --strip-query <MODE>       none | tracking (default) | all
+  --check-external           Send HEAD checks to external link targets
+  --check-images             Send HEAD checks to <img src> assets for broken images
+  --grep <REGEX>             Custom Search: record pages matching linear-time regex (repeatable)
+  --grep-missing <REGEX>     Custom Search: warn on pages NOT matching regex (repeatable)
+  --extract <NAME=REGEX>     Custom Regex Extraction: capture match/group 1 per page (repeatable)
+  --select <NAME=CSS>        Streaming CSS Selector Extraction (e.g. `price=.price` or `img=article img::attr(src)`)
+  --allow-http               Allow cleartext http:// URLs (default: refused)
+  --allow-private-ips        Allow RFC 6890 private IPs (default: refused)
+  --ignore-robots            Ignore robots.txt rules (only for sites you own)
+  --js                       Render SPA pages via blood-browser
+  --wait-until <EVENT>       SPA readiness: settled (default) | load | domcontentloaded | networkidle0 | networkidle2
+  --wait-for <SELECTOR>      Wait for CSS selector before extracting SPA HTML
+  --vitals [N]               Capture local lab Web Vitals (FCP, LCP, TTFB, TBT, layout/script ms) via blood-browser
+  --diff-js <N>              Sample up to N HTML pages for SSR vs JS-rendered diff
+  --browser-fallback         Auto-retry TLS 1.2 failures via blood-browser --no-js (default: on when installed)
+  --no-browser-fallback      Disable automatic TLS 1.2 blood-browser fallback
+  --browser-bin <PATH>       Explicit path to blood-browser binary
+  --fail-on <SEV>            Exit 1 if issues at severity 'error' or 'warn' exist
+  --json                     Emit JSON summary to stdout
+  --no-page-text             Redact untrusted third-party page prose from outputs
+
+ENRICH OPTIONS (`bleedingfrog enrich <DB>`):
+  --psi                      Fetch Google PageSpeed Insights v5 & CrUX field LCP/INP/CLS for top PageRank pages
+  --psi-key <KEY>            Optional PSI API key (fallback: PSI_API_KEY env)
+  --psi-strategy <MODE>      mobile (default) | desktop
+  --psi-limit <N>            Max top-PageRank pages to query via PSI (default: 20)
+  --gsc-site <PROPERTY>      Google Search Console property URL (e.g. sc-domain:example.com)
+  --gsc-token <TOKEN>        GSC OAuth2 Bearer token (fallback: GSC_ACCESS_TOKEN env)
+  --gsc-csv <PATH>           Offline GSC Pages export CSV import
+  --ga4-property <ID>        GA4 property ID (e.g. 123456789)
+  --ga4-token <TOKEN>        GA4 OAuth2 Bearer token (fallback: GA4_ACCESS_TOKEN env)
+  --ga4-csv <PATH>           Offline GA4 Pages & Screens CSV import
+  --ahrefs-target <DOMAIN>   Ahrefs site-explorer domain target
+  --ahrefs-token <TOKEN>     Ahrefs API v3 Bearer token (fallback: AHREFS_API_KEY env)
+  --ahrefs-csv <PATH>        Offline Ahrefs Top Pages / Best by Links CSV import
+  --days <N>                 Lookback window for GSC/GA4 APIs (default: 28, max: 3650)
+  --json                     Emit JSON EnrichSummary to stdout
+
+MCP OPTIONS (`bleedingfrog mcp [OPTIONS]`):
+  --mcp-root <DIR>           Confine all MCP file paths to DIR (default: current directory)
+  --allow-browser            Permit blood-browser modes (use_js, collect_vitals, diff_js, browser_fallback)
+  --allow-http               Permit cleartext http:// URLs in MCP tool calls
+  --allow-private-ips        Permit RFC 6890 private/loopback IPs in MCP tool calls
+  --allow-proxy              Permit proxy parameter in MCP crawl calls
+  --allow-cookie-file        Permit cookie_file parameter in MCP crawl calls (confined to --mcp-root)
+  --max-pages-cap <N>        Hard ceiling on MCP max_pages (default: 10000)
+""")?
+}
+
+/// Parse an unsigned 64-bit CLI flag value into `u64` or fail with a typed [[Error]].
+pub fn parse_u64_flag(flag: str, raw: str) -> u64 fails { Error } {
+    std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => fail Error.invalid_input("invalid $flag: '$raw'")
+        std.Overflow { .. } => fail Error.invalid_input("overflow for $flag: '$raw'")
+    }
+}
+
+/// Parse an HTTP header CLI argument `"Name: Value"` into `(name, value)`.
+pub fn parse_header_pair(raw: str) -> Option<(str, str)> {
+    let colon = raw.find(":") catch { std.NotFound {} => return .None }
+    let name = raw[0..colon].trim()
+    let val = raw[(colon + 1)..raw.len()].trim()
+    if name.is_empty() { return .None }
+    .Some((name, val))
+}
+
+/// Parse a `"name=expr"` pair for `--extract` and `--select`.
+pub fn parse_key_value_pair(raw: str) -> Option<(str, str)> {
+    let eq = raw.find("=") catch { std.NotFound {} => return .None }
+    let name = raw[0..eq].trim()
+    let pat = raw[(eq + 1)..raw.len()].trim()
+    if name.is_empty() || pat.is_empty() { return .None }
+    .Some((name, pat))
+}
+
+/// Count `(errors, warns, infos)` across a slice of [[IssueRecord]] values.
+pub fn count_issue_severities(issues: [IssueRecord]) -> (i64, i64, i64) {
+    let errs: i64 = 0
+    let warns: i64 = 0
+    let infos: i64 = 0
+    for iss in issues {
+        match Severity.from_str(iss.severity) {
+            .Some(.Error) => { errs += 1 },
+            .Some(.Warn) => { warns += 1 },
+            _ => { infos += 1 },
+        }
+    }
+    (errs, warns, infos)
+}
+
+priv fn write_or_stdout(out_file: Option<str>, content: str) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match out_file {
+        .Some(path) => {
+            std.sys.write_text(path, content) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write '$path'")
+                    return ExitCode.StorageError
+                }
+            }
+            ExitCode.Ok
+        },
+        .None => {
+            std.sys.Stdio.write_out(content)?
+            ExitCode.Ok
+        },
+    }
+}

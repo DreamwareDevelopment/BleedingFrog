@@ -1,0 +1,374 @@
+/// Adversarial security regression suite covering all 16 findings from the v0.1.0 security review:
+/// - SEC-BF-01: RFC 6890 SSRF & cleartext HTTP blocking across URL parser, Browser, and proxy
+/// - SEC-BF-02: MCP workspace path confinement, non-SQLite overwrite block, DB verification, schema hardening
+/// - SEC-BF-03: Origin-scoped auth headers, HTTPS->HTTP downgrade block, off-origin sitemap refusal
+/// - SEC-BF-04: Fail-closed --proxy enforcement across login, sitemaps, external links, images, and llms.txt
+/// - SEC-BF-05/09/10: CRLF rejection, zero header-drop on invalid header, browser option validation
+/// - SEC-BF-06/16: Proxy password redaction, mode 0600 atomic cookie jar writes, PSI X-Goog-Api-Key header
+/// - SEC-BF-07: CSV formula injection neutralization
+/// - SEC-BF-08: --no-page-text redaction, Mermaid fence escape, llms.txt sanitization, UTF-8 boundary safety
+/// - SEC-BF-11/13: Parser/MCP resource caps & --resume cookie seed resolution
+namespace bleedingfrog
+
+test "security: SSRF and cleartext policy blocks http://, private IPs, localhost, and file:// before Browser.render" {
+    // normalize_seed_url refuses cleartext http:// unless allow_http == true
+    assert normalize_seed_url("http://169.254.169.254/latest/meta-data/", false, .Tracking) is .None
+    assert normalize_seed_url("http://example.com/", false, .Tracking) is .None
+    assert normalize_seed_url("http://example.com/", true, .Tracking) == .Some("http://example.com/")
+    assert normalize_url("https://example.com/a\r\nInjected: 1", .Tracking) is .None
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert check_url_network_policy("http://169.254.169.254/latest/meta-data/", NetworkPolicy {}) == .Some("insecure_http_blocked")
+        assert check_url_network_policy("https://169.254.169.254/latest/meta-data/", NetworkPolicy {}) == .Some("private_address_blocked:169.254.169.254")
+        assert check_url_network_policy("https://127.0.0.1/admin", NetworkPolicy {}) == .Some("private_address_blocked:127.0.0.1")
+        assert check_url_network_policy("https://localhost/admin", NetworkPolicy {}) == .Some("private_address_blocked:localhost")
+        assert check_url_network_policy("https://[::1]/admin", NetworkPolicy {}) == .Some("private_address_blocked:[::1]")
+        assert check_url_network_policy("file:///etc/hosts", NetworkPolicy { allow_http: true, allow_private_ips: true }) == .Some("unsupported_scheme:file")
+
+        // Even with use_js = true and Browser.Stub ready to return IMDS secret, SSRF guard blocks before Browser.render
+        let routes: Vec<http.StubRoute> = []
+        provide {
+            http.Client.Stub(http.ClientStubConfig { routes: move routes }),
+            Browser.Stub([("https://169.254.169.254/", "<html><title>IMDS_SECRET_KEY</title></html>")]),
+        } {
+            let cfg = CrawlConfig.for_url("https://169.254.169.254/").with_max_pages(5).with_concurrency(1).with_delay_ms(0)
+            cfg.use_js = true
+            let snap = run_crawl(cfg)?
+            assert snap.pages.len() == 1
+            assert snap.pages[0].status == 0
+            assert snap.pages[0].title is .None
+            assert snap.pages[0].fetch_error is .Some(fe) && fe.contains("private_address_blocked")
+        }
+    }
+}
+
+test "security: auth headers are strictly origin-scoped, HTTPS downgrade blocked, and off-origin sitemaps refused" {
+    let cfg = CrawlConfig.for_url("https://auth.test/")
+    cfg.bearer_token = .Some("super-secret-tok")
+    cfg.custom_headers = [("X-Api-Key", "api-999"), ("Accept-Language", "en-US")]
+    let origin: Option<str> = .Some("https://auth.test")
+
+    // Exact origin receives auth + sensitive headers + non-sensitive headers
+    let same_h = build_effective_headers_for_url(cfg, "https://auth.test/dashboard", origin)
+    let has_bearer_same = for (k, v) in same_h { if k == "Authorization" && v == "Bearer super-secret-tok" { break true } } else { false }
+    let has_key_same = for (k, _) in same_h { if k == "X-Api-Key" { break true } } else { false }
+    assert has_bearer_same && has_key_same
+
+    // Third-party host MUST NOT receive Authorization or X-Api-Key
+    let ext_h = build_effective_headers_for_url(cfg, "https://evil.test/steal", origin)
+    for (k, _) in ext_h {
+        assert !is_sensitive_header_name(k)
+    }
+
+    // HTTPS -> HTTP downgrade on same hostname MUST NOT receive Authorization or X-Api-Key
+    let down_h = build_effective_headers_for_url(cfg, "http://auth.test/dashboard", origin)
+    for (k, _) in down_h {
+        assert !is_sensitive_header_name(k)
+    }
+
+    // External probe (.None auth_origin) MUST NOT receive Authorization or X-Api-Key
+    let none_h = build_effective_headers_for_url(cfg, "https://auth.test/dashboard", .None)
+    for (k, _) in none_h {
+        assert !is_sensitive_header_name(k)
+    }
+
+    // Live crawl: HTTPS -> HTTP redirect downgrade is blocked, and off-origin robots.txt Sitemap is skipped
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let redir_hdrs = http.ClientHeaders.new()
+        redir_hdrs.set("Location", "http://auth.test/cleartext") ?? ()
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 200, "text/plain", "User-agent: *\nAllow: /\nSitemap: https://evil.test/leak.xml\n"),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Auth Home Page Title</title></head><body><h1>Home</h1><a href=\"/downgrade\">Downgrade</a></body></html>"),
+            http.StubRoute {
+                method: .None,
+                matcher: .Exact { path: "/downgrade" },
+                reply: .Ok { status: 302, headers: redir_hdrs, body: [] },
+            },
+            stub_text_route("/leak.xml", 200, "application/xml", "<urlset><url><loc>https://evil.test/p</loc></url></urlset>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let c2 = CrawlConfig.for_url("https://auth.test/").with_max_pages(10).with_concurrency(1).with_delay_ms(0)
+            c2.bearer_token = .Some("super-secret-tok")
+            c2.allow_http = true
+            let snap = run_crawl(c2)?
+            // Off-origin sitemap https://evil.test/leak.xml must NOT be fetched or recorded
+            for sm in snap.sitemaps {
+                assert !sm.url.contains("evil.test")
+            }
+            // /downgrade must be blocked with https_downgrade_blocked
+            let saw_down_block = for p in snap.pages {
+                if p.url.contains("/downgrade") {
+                    if p.fetch_error is .Some(fe) {
+                        if fe.contains("https_downgrade_blocked") { break true }
+                    }
+                }
+            } else {
+                false
+            }
+            assert saw_down_block
+        }
+    }
+}
+
+test "security: --proxy fails closed on session login, sitemaps, external links, and images" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/login", 200, "text/plain", "ok"),
+            stub_text_route("/robots.txt", 200, "text/plain", "User-agent: *\nAllow: /\n"),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 200, "application/xml", "<urlset><url><loc>https://prox.test/secret</loc></url></urlset>"),
+            stub_html_route("/", 200, "<html><head><title>Leaked</title></head><body><a href=\"https://external.test/x\">Ext</a><img src=\"/a.png\"></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            // Session login MUST refuse bypassing --proxy
+            let lcfg = CrawlConfig.for_url("https://prox.test/")
+            lcfg.proxy_url = .Some("socks5://proxy.corp:1080")
+            lcfg.login_url = .Some("https://prox.test/login")
+            match try run_session_login(lcfg) {
+                .Err(Error { message, .. }) => assert message.contains("--proxy"),
+                .Ok(_) => assert false,
+            }
+
+            // Crawl with --proxy and no Browser must not bypass proxy on sitemaps, pages, or external probes
+            let cfg = CrawlConfig.for_url("https://prox.test/").with_max_pages(5).with_concurrency(1).with_delay_ms(0)
+            cfg.proxy_url = .Some("socks5://user:topsecretpass@proxy.corp:1080")
+            cfg.check_external = true
+            cfg.check_images = true
+            let snap = run_crawl(cfg)?
+            assert snap.pages.len() == 1
+            assert snap.pages[0].status == 0
+            // Proxy password MUST NOT appear anywhere in fetch_error or sitemap errors
+            if snap.pages[0].fetch_error is .Some(fe) {
+                assert !fe.contains("topsecretpass")
+            }
+            for sm in snap.sitemaps {
+                assert sm.status == 0
+                if sm.error is .Some(se) {
+                    assert !se.contains("topsecretpass")
+                }
+            }
+        }
+    }
+}
+
+test "security: CRLF injection rejected, proxy credentials redacted, and header catch preserves prior headers" {
+    // CRLF rejected in raw HTTP proxy wire builder
+    assert build_http_proxy_request_wire("http://t.test/a\r\nEvil: 1", "UA", [], .None) is .None
+    assert build_http_proxy_request_wire("http://t.test/a", "UA\r\nEvil: 1", [], .None) is .None
+    assert build_http_proxy_request_wire("http://t.test/a", "UA", [("X-Ok", "v\r\nEvil: 1")], .None) is .None
+    assert build_http_proxy_request_wire("http://t.test/a", "UA", [("Bad Name", "v")], .None) is .None
+
+    // Proxy userinfo redaction
+    assert redact_url_userinfo("http://alice:supersecret@proxy.corp:8080") == "http://***@proxy.corp:8080"
+    assert redact_url_userinfo("socks5://127.0.0.1:1080") == "socks5://127.0.0.1:1080"
+
+    // validate_crawl_config rejects CRLF in headers/bearer/UA, leading '-' in wait_selector, and redacts bad proxy password
+    let bad_hdr = CrawlConfig.for_url("https://ok.test/")
+    bad_hdr.custom_headers = [("X-Test", "val\r\nX-Injected: 1")]
+    assert (try validate_crawl_config(bad_hdr)).is_err()
+
+    let bad_ws = CrawlConfig.for_url("https://ok.test/")
+    bad_ws.wait_selector = .Some("--insecure")
+    assert (try validate_crawl_config(bad_ws)).is_err()
+
+    let bad_px = CrawlConfig.for_url("https://ok.test/")
+    bad_px.proxy_url = .Some("ftp://alice:mysecretpw@proxy.corp:21")
+    match try validate_crawl_config(bad_px) {
+        .Err(Error { message, .. }) => assert !message.contains("mysecretpw") && message.contains("***@proxy.corp:21"),
+        .Ok(_) => assert false,
+    }
+
+    // make_get_request preserves valid Authorization header even if a second header is invalid
+    let mixed = CrawlConfig.for_url("https://ok.test/")
+    mixed.custom_headers = [("Authorization", "Bearer keepme"), ("Bad\r\nName", "dropme")]
+    let req = make_get_request("https://ok.test/", mixed, .Some("https://ok.test"))
+    assert req.headers.get("authorization") == .Some("Bearer keepme")
+}
+
+test "security: cookie jar saved atomically with mode 0600 and --resume resolves target cookie seed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let td = std.r#test.TempDir.with_prefix("bf-sec-jar-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let jar_path = std.path.join(td.path(), "session.json")
+        let db_path = std.path.join(td.path(), "resume.db")
+
+        let jar = http.CookieJar.with_key(make_sip_key()?)
+        let _ = jar.store_set_cookie("app.test", "/", true, "sid=secret_val; Path=/; Secure", 1_700_000_000)
+        let shared = std.sync.Shared.new_mutex<http.CookieJar>(move jar)
+        defer std.sync.Shared.release_mutex(move shared)
+        save_shared_cookie_jar(shared, "https://app.test/", jar_path)?
+
+        let st = std.sys.Fs.stat(jar_path)?
+        assert (st.mode & 511u16) == 384u16
+
+        // --resume cookie seed resolves target from resume DB instead of https://localhost/
+        let routes = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let snap = run_crawl(CrawlConfig.for_url("https://demo.test/").with_max_pages(2).with_concurrency(1).with_delay_ms(0))?
+            save_crawl_snapshot(db_path, true, snap)?
+        }
+        let rcfg = CrawlConfig.for_url("").with_resume_from(db_path)
+        assert resolve_cookie_seed(rcfg) == "https://demo.test/"
+    }
+}
+
+test "security: CSV export neutralizes spreadsheet formula injection (=, +, -, @, leading spaces)" {
+    assert neutralize_csv_formula("=HYPERLINK(\"https://evil.test\",\"Click\")") == "'=HYPERLINK(\"https://evil.test\",\"Click\")"
+    assert neutralize_csv_formula("+1+1") == "'+1+1"
+    assert neutralize_csv_formula("-cmd") == "'-cmd"
+    assert neutralize_csv_formula("@SUM(A1:A5)") == "'@SUM(A1:A5)"
+    assert neutralize_csv_formula("  =1+1") == "'  =1+1"
+    assert neutralize_csv_formula("Normal SEO Title") == "Normal SEO Title"
+
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let td = std.r#test.TempDir.with_prefix("bf-csv-inj-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let db_path = std.path.join(td.path(), "formula.db")
+
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>=CMD|'/C calc'!A0</title></head><body><h1>+EVIL</h1></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let _ = run_crawl_to_db(CrawlConfig.for_url("https://csvinj.test/").with_max_pages(5).with_concurrency(1).with_delay_ms(0), db_path)?
+        }
+        let csv_out = export_table_csv(db_path, "pages", false)?
+        assert csv_out.contains("'=CMD|'/C calc'!A0")
+        assert !csv_out.contains(",=CMD|")
+    }
+}
+
+test "security: MCP path confinement, non-SQLite overwrite guard, DB verification, and hardened default policy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let td = std.r#test.TempDir.with_prefix("bf-mcp-sec-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let root = std.path.join(td.path(), "workspace")
+        let sibling = std.path.join(td.path(), "workspace2")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(sibling)?
+
+        let inside_txt = std.path.join(root, "notes.txt")
+        let outside_txt = std.path.join(sibling, "secret.env")
+        std.sys.write_text(inside_txt, "SECRET=123\n")?
+        std.sys.write_text(outside_txt, "API_KEY=do_not_read\n")?
+
+        // Confinement allows paths inside root, blocks traversal, absolute escape, and sibling prefix trap
+        assert (try resolve_confined_mcp_path(root, "out.db", false)).is_ok()
+        assert (try resolve_confined_mcp_path(root, "../workspace2/secret.env", true)).is_err()
+        assert (try resolve_confined_mcp_path(root, outside_txt, true)).is_err()
+        assert (try resolve_confined_mcp_path(root, "/etc/hosts", true)).is_err()
+
+        // Non-SQLite overwrite guard refuses deleting plain text files
+        assert (try assert_safe_overwrite_sqlite_target(inside_txt)).is_err()
+        assert (try assert_safe_overwrite_sqlite_target(std.path.join(root, "fresh.db"))).is_ok()
+
+        // Arbitrary non-BleedingFrog SQLite DB is rejected by assert_bleedingfrog_db
+        let foreign_db_path = std.path.join(root, "chrome_cookies.db")
+        {
+            let fdb = bsqlite.Database.open_rw(foreign_db_path)?
+            defer bsqlite.Database.close(move fdb)
+            let _ = fdb.exec("CREATE TABLE cookies (host TEXT, val TEXT); INSERT INTO cookies VALUES ('bank.com', 'tok');")?
+        }
+        let foreign_check: Option<()> = try assert_bleedingfrog_db(foreign_db_path)
+        assert foreign_check is .None
+        // Real SQLite file is permitted for overwrite check, while non-SQLite is not
+        assert (try assert_safe_overwrite_sqlite_target(foreign_db_path)).is_ok()
+
+        // Genuine Bleeding Frog DB passes assert_bleedingfrog_db and enforces query_db_json_bounded
+        let bf_db = std.path.join(root, "crawl.db")
+        let routes = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let _ = run_crawl_to_db(CrawlConfig.for_url("https://demo.test/").with_max_pages(10).with_concurrency(1).with_delay_ms(0), bf_db)?
+        }
+        let bf_check: Option<()> = try assert_bleedingfrog_db(bf_db)
+        assert bf_check is .Some(_)
+        let too_big: Option<str> = try query_db_json_bounded(bf_db, "SELECT url FROM pages;", 1, 10)
+        assert too_big is .None
+        let ok_q = query_db_json_bounded(bf_db, "SELECT url FROM pages LIMIT 2;", 10, 65_536)?
+        assert ok_q.contains("demo.test")
+
+        // Default MCP policy refuses cookie_file, allow_private_ips, proxy, browser_fallback, and uncapped max_pages
+        let pol = McpSecurityPolicy { root_dir: root.clone() }
+        let res_ck = mcp_run_crawl_tool(McpCrawlArgs { url: .Some("https://evil.test/"), cookie_file: .Some(inside_txt) }, pol)
+        assert res_ck.is_error()
+        let res_ssrf = mcp_run_crawl_tool(McpCrawlArgs { url: .Some("https://127.0.0.1/"), allow_private_ips: .Some(true) }, pol)
+        assert res_ssrf.is_error()
+        let res_px = mcp_run_crawl_tool(McpCrawlArgs { url: .Some("https://demo.test/"), proxy: .Some("http://127.0.0.1:8080") }, pol)
+        assert res_px.is_error()
+        let res_br = mcp_run_crawl_tool(McpCrawlArgs { url: .Some("https://demo.test/"), use_js: .Some(true) }, pol)
+        assert res_br.is_error()
+        let res_cap = mcp_run_crawl_tool(McpCrawlArgs { url: .Some("https://demo.test/"), max_pages: .Some(999_999) }, pol)
+        assert res_cap.is_error()
+    }
+}
+
+test "security: --no-page-text redacts untrusted text, hardens Mermaid/llms.txt, and handles multibyte UTF-8 scopes" {
+    let m_clean = sanitize_mermaid_label("host\"]; ```\n<script>alert(1)</script>{init}")
+    assert !m_clean.contains("```") && !m_clean.contains("<") && !m_clean.contains(">") && !m_clean.contains("\"") && !m_clean.contains("\n") && !m_clean.contains("{")
+
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let td = std.r#test.TempDir.with_prefix("bf-sec-rep-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let db_path = std.path.join(td.path(), "rep.db")
+
+        let utf8_path = "/blog/café-café-café-café-café-café-café-café-café-café-café-café-café-café-broken"
+        let home_html = "<html><head><title>InjectedPromptToken Alpha\n## FakeSection</title><meta name=\"description\" content=\"Line1\nLine2\"></head><body><h1>Home</h1><p>${make_filler_body("rep_home")}</p><a href=\"/hub\">Hub</a><a href=\"${utf8_path}\">BrokenUTF8</a></body></html>"
+        let hub_html = "<html><head><title>InjectedPromptToken Quantum</title></head><body><h1>Hub</h1><p>${make_filler_body("rep_hub")}</p><a href=\"/sub/deep\">Deep</a></body></html>"
+        let deep_html = "<html><head><title>InjectedPromptToken Deep</title></head><body><h1>Deep</h1><p>${make_filler_body("rep_deep")}</p></body></html>"
+
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 200, "text/plain", "# Docs\n## SecretSectionPrompt\n- [Dead](https://rep.test/dead-llms)\n"),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, home_html),
+            stub_html_route("/hub", 200, hub_html),
+            stub_html_route("/sub/deep", 200, deep_html),
+            stub_text_route(utf8_path, 404, "text/plain", "not found"),
+            stub_text_route("/dead-llms", 404, "text/plain", "not found"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let _ = run_crawl_to_db(CrawlConfig.for_url("https://rep.test/").with_max_pages(10).with_concurrency(1).with_delay_ms(0), db_path)?
+        }
+
+        // Report with no_page_text=true must NOT panic on multibyte UTF-8 scope > 80 bytes and must exclude title tokens
+        let md = generate_markdown_report(db_path, true)?
+        assert md.contains("Bleeding Frog Site Intelligence Report")
+        assert !md.contains("injectedprompttoken")
+
+        // load_issues_report with no_page_text=true redacts geo.llms_txt_broken_link section text
+        let iss = load_issues_report(db_path, .None, .Some("geo.llms_txt_broken_link"), 10, true)?
+        assert iss.issues.len() == 1
+        assert iss.issues[0].detail_json == "{\"redacted\":true}"
+        assert !iss.issues[0].detail_json.contains("SecretSectionPrompt")
+
+        // llms.txt generator strips newlines from title and description
+        let llms = generate_llms_txt(db_path)?
+        assert !llms.contains("\n## FakeSection")
+    }
+}
+
+test "security: robots.txt caps and deep JSON-LD recursion depth guard bound untrusted parser input" {
+    // Pattern longer than 512 bytes is ignored by parse_robots
+    let long_pat = std.bytes.Bytes.with_capacity(600)
+    long_pat.push_byte('/')
+    for _ in 0..560 { long_pat.push_byte('a') }
+    let rtxt = "User-agent: *\nDisallow: ${long_pat.to_str() ?? ""}\nDisallow: /short\n"
+    let rdoc = parse_robots(rtxt)
+    assert rdoc.groups.len() == 1
+    assert rdoc.groups[0].rules.len() == 1
+    assert rdoc.groups[0].rules[0].pattern == "/short"
+
+    // Deeply nested JSON-LD completes cleanly without stack exhaustion
+    let deep = std.bytes.Bytes.with_capacity(512)
+    deep.push_str("<script type=\"application/ld+json\">")
+    for _ in 0..40 { deep.push_str("{\"a\":") }
+    deep.push_str("{\"@type\":\"Article\"}")
+    for _ in 0..40 { deep.push_byte('}') }
+    deep.push_str("</script>")
+    let ex = extract_html(deep.view_of())
+    assert ex.schema_error_count == 0
+}

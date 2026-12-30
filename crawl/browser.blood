@@ -1,0 +1,389 @@
+/// Thread-safe algebraic effect [[Browser]] and pluggable layers for `blood-browser`
+/// JavaScript SPA rendering (`--js`), SSR-vs-CSR diffing (`--diff-js`), local lab Web Vitals
+/// (`--vitals`), SOCKS5/HTTP(S) proxy tunneling, and automatic TLS 1.2 fallback (`--browser-fallback`).
+///
+/// Resolving the `blood-browser` executable path once on the main thread via [[resolve_browser_bin]]
+/// keeps `std.sys.Env` and `std.sys.Fs` out of parallel worker closures so [[Browser]] satisfies
+/// Blood's `shareable service` concurrency proof.
+namespace bleedingfrog
+
+/// Local lab Web Vitals extracted from `blood-browser render --timings` + `PerformanceObserver`.
+@derive(std.Eq, std.Show)
+pub struct LabVitals {
+    pub fcp_ms: Option<i64> = .None
+    pub lcp_ms: Option<i64> = .None
+    pub ttfb_ms: Option<i64> = .None
+    pub tbt_ms: i64 = 0
+    pub long_task_count: i64 = 0
+    pub layout_ms: i64 = 0
+    pub script_ms: i64 = 0
+    pub render_total_ms: i64 = 0
+}
+
+/// Options governing a single [[Browser.render]] invocation.
+@derive(std.Eq, std.Show)
+pub struct BrowserRenderOptions {
+    pub run_js: bool = false
+    pub collect_vitals: bool = false
+    pub wait_until: str = "settled"
+    pub wait_selector: Option<str> = .None
+    pub timeout_ms: u64 = 15_000
+    pub user_agent: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub cookies: Vec<str> = []
+    pub cookie_file: Option<str> = .None
+    pub proxy: Option<str> = .None
+    pub no_proxy: Option<str> = .None
+    pub allow_http: bool = false
+    pub allow_private_ips: bool = false
+    pub auth_origin: Option<str> = .None
+}
+
+/// Result returned by a single [[Browser.render]] invocation.
+@derive(std.Eq, std.Show)
+pub struct BrowserFetchResult {
+    pub ok: bool
+    pub html: str
+    pub fetch_ms: u64
+    pub error: Option<str>
+    pub vitals: Option<LabVitals> = .None
+}
+
+/// Pluggable thread-safe browser rendering effect (safe to cross into `parallel_for` workers).
+pub shareable service Browser {
+    /// Returns `true` when this layer is backed by a usable browser renderer.
+    fn is_available() -> bool
+    /// Render `url` into HTML (and optional lab Web Vitals) using `options`.
+    fn render(url: str, options: BrowserRenderOptions) -> BrowserFetchResult
+}
+
+/// Resolve the path to an installed `blood-browser` binary from CLI override, env, or standard paths.
+pub fn resolve_browser_bin(override_bin: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if override_bin is .Some(b) {
+        if !b.is_empty() { return .Some(b.clone()) }
+    }
+    if std.sys.Env.var("BLOOD_BROWSER_BIN") is .Some(eb) {
+        if !eb.is_empty() { return .Some(eb) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let local = "$home/.local/bin/blood-browser"
+        if std.sys.Fs.exists(local) ?? false {
+            return .Some(local)
+        }
+    }
+    if std.sys.Fs.exists("/usr/local/bin/blood-browser") ?? false {
+        return .Some("/usr/local/bin/blood-browser")
+    }
+    if std.sys.Fs.exists("/opt/homebrew/bin/blood-browser") ?? false {
+        return .Some("/opt/homebrew/bin/blood-browser")
+    }
+    .None
+}
+
+priv fn json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_as_i64(val: std.json.Value) -> Option<i64> {
+    if val.as_i64() is .Some(n) { return .Some(n) }
+    match val.as_f64() {
+        .Some(f) => .Some(f.to_i64()),
+        .None => .None,
+    }
+}
+
+priv fn json_as_str(val: std.json.Value) -> Option<str> {
+    match val {
+        .Str { value: s } => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// Parse a `blood-browser render --outputs html,data --timings --json` payload into HTML and [[LabVitals]].
+pub fn parse_browser_render_json(raw_json: str, elapsed_ms: u64) -> BrowserFetchResult {
+    let root = std.json.decode<std.json.Value>(raw_json) catch {
+        std.json.Bad { .. } => return BrowserFetchResult {
+            ok: false,
+            html: "",
+            fetch_ms: elapsed_ms,
+            error: .Some("invalid JSON returned by blood-browser render"),
+        }
+    }
+    let data_obj = match json_field(root, "data") {
+        .Some(d) => d,
+        .None => return BrowserFetchResult {
+            ok: false,
+            html: "",
+            fetch_ms: elapsed_ms,
+            error: .Some("missing data payload in blood-browser render output"),
+        },
+    }
+    let html = match json_field(data_obj, "html") {
+        .Some(hv) => json_as_str(hv) ?? "",
+        .None => "",
+    }
+
+    let fcp_ms: Option<i64> = .None
+    let lcp_ms: Option<i64> = .None
+    let ttfb_ms: Option<i64> = .None
+    let tbt_ms: i64 = 0
+    let long_task_count: i64 = 0
+
+    if json_field(data_obj, "data") is .Some(vdata) {
+        if json_field(vdata, "fcp_ms") is .Some(v) { fcp_ms = json_as_i64(v) }
+        if json_field(vdata, "lcp_ms") is .Some(v) { lcp_ms = json_as_i64(v) }
+        if json_field(vdata, "ttfb_ms") is .Some(v) { ttfb_ms = json_as_i64(v) }
+        if json_field(vdata, "tbt_ms") is .Some(v) { tbt_ms = json_as_i64(v) ?? 0 }
+        if json_field(vdata, "long_tasks") is .Some(v) { long_task_count = json_as_i64(v) ?? 0 }
+    }
+
+    let layout_ms: i64 = 0
+    let script_ms: i64 = 0
+    let render_total_ms: i64 = elapsed_ms.to_i64()
+    if json_field(root, "timings") is .Some(tm) {
+        if json_field(tm, "layout") is .Some(v) {
+            layout_ms = (json_as_i64(v) ?? 0) / 1_000
+        }
+        if json_field(tm, "script") is .Some(v) {
+            script_ms = (json_as_i64(v) ?? 0) / 1_000
+        }
+        if json_field(tm, "total") is .Some(v) {
+            let t_ms = (json_as_i64(v) ?? 0) / 1_000
+            if t_ms > 0 { render_total_ms = t_ms }
+        }
+    }
+
+    BrowserFetchResult {
+        ok: !html.is_empty(),
+        html,
+        fetch_ms: elapsed_ms,
+        error: if html.is_empty() { .Some("blood-browser render returned empty HTML") } else { .None },
+        vitals: .Some(LabVitals {
+            fcp_ms,
+            lcp_ms,
+            ttfb_ms,
+            tbt_ms,
+            long_task_count,
+            layout_ms,
+            script_ms,
+            render_total_ms,
+        }),
+    }
+}
+
+priv const VITALS_PROBE_JS: str = "(() => { const e = (typeof performance !== 'undefined' && performance.getEntries) ? performance.getEntries() : []; let fcp = null, lcp = null, ttfb = null, tbt = 0, lt = 0; for (const x of e) { if (x.entryType === 'paint' && x.name === 'first-contentful-paint') fcp = Math.round(x.startTime); if (x.entryType === 'largest-contentful-paint') lcp = Math.round(x.startTime); if (x.entryType === 'navigation' && typeof x.responseStart === 'number') ttfb = Math.round(x.responseStart); if (x.entryType === 'longtask') { lt++; if (x.duration > 50) tbt += Math.round(x.duration - 50); } } return { fcp_ms: fcp, lcp_ms: lcp, ttfb_ms: ttfb, tbt_ms: tbt, long_tasks: lt }; })()"
+
+/// Resolve a private temp directory once on the main thread for ephemeral `0600` browser cookie files.
+pub fn resolve_browser_temp_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(td) {
+        if !td.is_empty() { return td }
+    }
+    if std.sys.Env.var("TEMP") is .Some(td) {
+        if !td.is_empty() { return td }
+    }
+    "/tmp"
+}
+
+/// Render a page via the external `blood-browser` binary (`html` or `render` with `--timings`),
+/// enforcing scheme/RFC 6890 SSRF pre-flight checks, origin-scoped auth headers, `0600` temp
+/// cookie-file handoff (avoiding `-b` secrets in `ps` argv), `--flag=value` formatting, and `--`.
+pub fn fetch_via_blood_browser(
+    bin: str,
+    temp_dir: str,
+    url: str,
+    options: BrowserRenderOptions,
+) -> BrowserFetchResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random } {
+    let t0 = std.sys.Clock.now()
+
+    if check_url_network_policy(url, NetworkPolicy { allow_http: options.allow_http, allow_private_ips: options.allow_private_ips, strict_dns: true }) is .Some(reason) {
+        return BrowserFetchResult {
+            ok: false,
+            html: "",
+            fetch_ms: 0,
+            error: .Some(reason),
+        }
+    }
+    if options.proxy is .Some(px) {
+        if !px.is_empty() {
+            if !options.allow_private_ips {
+                if parse_proxy_spec(px) is .Some(ps) {
+                    if is_reserved_local_hostname(ps.host) || http.is_private(ps.host) {
+                        return BrowserFetchResult {
+                            ok: false,
+                            html: "",
+                            fetch_ms: 0,
+                            error: .Some("private_proxy_blocked:${ps.host}"),
+                        }
+                    }
+                    if http.parse_ip(ps.host) is .None {
+                        match try std.sys.Dns.resolve(ps.host) {
+                            .Ok(addrs) => {
+                                for a in addrs {
+                                    if http.is_private(a) {
+                                        return BrowserFetchResult {
+                                            ok: false,
+                                            html: "",
+                                            fetch_ms: 0,
+                                            error: .Some("private_proxy_blocked:$a"),
+                                        }
+                                    }
+                                }
+                            },
+                            .Err(_) => {
+                                return BrowserFetchResult {
+                                    ok: false,
+                                    html: "",
+                                    fetch_ms: 0,
+                                    error: .Some("proxy_dns_failed:${ps.host}"),
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    return BrowserFetchResult {
+                        ok: false,
+                        html: "",
+                        fetch_ms: 0,
+                        error: .Some("invalid_proxy:${redact_url_userinfo(px)}"),
+                    }
+                }
+            }
+        }
+    }
+
+    let cmd = std.sys.command(bin)
+    if options.collect_vitals {
+        cmd.args.push("render")
+        cmd.args.push("--outputs=html,data")
+        cmd.args.push("--script=${VITALS_PROBE_JS}")
+        cmd.args.push("--timings")
+        cmd.args.push("--json")
+    } else {
+        cmd.args.push("html")
+    }
+
+    if !options.run_js && !options.collect_vitals {
+        cmd.args.push("--no-js")
+    } else {
+        let wu = if options.wait_until.is_empty() { "settled" } else { options.wait_until.clone() }
+        cmd.args.push("--wait-until=$wu")
+        if options.wait_selector is .Some(ws) {
+            let clean_ws = ws.trim()
+            if !clean_ws.is_empty() && !contains_ctl_or_crlf(clean_ws) && !clean_ws.starts_with("-") {
+                cmd.args.push("--wait-for=$clean_ws")
+            }
+        }
+    }
+
+    if !options.collect_vitals {
+        cmd.args.push("--block=image")
+        cmd.args.push("--block=font")
+        cmd.args.push("--block=media")
+    }
+
+    cmd.args.push("--timeout-ms=${options.timeout_ms}")
+    if !options.user_agent.is_empty() && !contains_ctl_or_crlf(options.user_agent) {
+        cmd.args.push("--user-agent=${options.user_agent}")
+    }
+    let allow_auth = is_same_auth_origin(url, options.auth_origin)
+    for (hn, hv) in options.headers {
+        if is_sensitive_header_name(hn) && !allow_auth { continue }
+        if !is_valid_http_header_name(hn) || !is_valid_http_header_value(hv) { continue }
+        cmd.args.push("--header=${hn}: ${hv}")
+    }
+
+    let ephemeral_cookie_file: Option<str> = .None
+    defer {
+        if ephemeral_cookie_file is .Some(ep) {
+            std.sys.Fs.remove(ep) ?? ()
+        }
+    }
+
+    if options.cookie_file is .Some(cf) {
+        let clean_cf = cf.trim()
+        if !clean_cf.is_empty() && !contains_ctl_or_crlf(clean_cf) && !clean_cf.starts_with("-") {
+            cmd.args.push("--cookie-file=$clean_cf")
+        }
+    } else if !options.cookies.is_empty() && allow_auth {
+        let cookie_lines: Vec<str> = []
+        for ck in options.cookies {
+            if !contains_ctl_or_crlf(ck) && ck.contains("=") {
+                cookie_lines.push(ck.clone())
+            }
+        }
+        if !cookie_lines.is_empty() {
+            if (try std.sys.Random.bytes(8)) is .Ok(rb) {
+                let cpath = std.path.join(temp_dir, "bf-ck-${hex_bytes_lower(rb.view_of())}.txt")
+                let body = "${std.text.join(cookie_lines, "\n")}\n"
+                if (try write_private_file_0600(cpath, body)) is .Ok(_) {
+                    ephemeral_cookie_file = .Some(cpath.clone())
+                    cmd.args.push("--cookie-file=$cpath")
+                }
+            }
+        }
+    }
+
+    if options.proxy is .Some(px) {
+        if !px.is_empty() && !contains_ctl_or_crlf(px) {
+            cmd.args.push("--proxy=$px")
+        }
+    }
+    if options.no_proxy is .Some(np) {
+        if !np.is_empty() && !contains_ctl_or_crlf(np) {
+            cmd.args.push("--no-proxy=$np")
+        }
+    }
+    cmd.args.push("--")
+    cmd.args.push(url.clone())
+    cmd.timeout_ns = (options.timeout_ms + 5_000) * 1_000_000
+
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+    match res {
+        .Some(out) => {
+            if options.collect_vitals {
+                parse_browser_render_json(out.stdout, elapsed_ms)
+            } else {
+                BrowserFetchResult {
+                    ok: true,
+                    html: out.stdout,
+                    fetch_ms: elapsed_ms,
+                    error: .None,
+                }
+            }
+        },
+        .None => BrowserFetchResult {
+            ok: false,
+            html: "",
+            fetch_ms: elapsed_ms,
+            error: .Some("blood-browser exited nonzero or timed out"),
+        },
+    }
+}
+
+/// Production thread-safe [[Browser]] layer backed by a pre-resolved `blood-browser` binary path.
+pub layer Browser.Live(bin: Option<str>, temp_dir: str): Browser needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random } {
+    fn is_available() -> bool {
+        bin is .Some(_)
+    }
+
+    fn render(url: str, options: BrowserRenderOptions) -> BrowserFetchResult {
+        match bin {
+            .Some(path) => fetch_via_blood_browser(path, temp_dir, url, options),
+            .None => BrowserFetchResult {
+                ok: false,
+                html: "",
+                fetch_ms: 0,
+                error: .Some("blood-browser binary not found"),
+            },
+        }
+    }
+}

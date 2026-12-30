@@ -1,0 +1,266 @@
+/// Shared deterministic HTTP & [[Browser]] test layers, route builders, and issue assertion helpers.
+namespace bleedingfrog
+
+/// Zero-capability [[Browser]] test layer reporting no browser backend available.
+pub layer Browser.Unavailable: Browser {
+    fn is_available() -> bool {
+        false
+    }
+
+    fn render(_url: str, _options: BrowserRenderOptions) -> BrowserFetchResult {
+        BrowserFetchResult {
+            ok: false,
+            html: "",
+            fetch_ms: 0,
+            error: .Some("blood-browser binary not found"),
+        }
+    }
+}
+
+/// Deterministic in-memory [[Browser]] test layer powering offline `--js`, `--diff-js`, `--vitals`,
+/// `--proxy`, and `--browser-fallback` tests.
+pub layer Browser.Stub(pages: Vec<(str, str)>): Browser {
+    fn is_available() -> bool {
+        true
+    }
+
+    fn render(url: str, options: BrowserRenderOptions) -> BrowserFetchResult {
+        for (target_url, html_body) in pages {
+            if target_url == url {
+                let vitals_opt: Option<LabVitals> = if options.collect_vitals {
+                    .Some(LabVitals {
+                        fcp_ms: .Some(180),
+                        lcp_ms: .Some(420),
+                        ttfb_ms: .Some(45),
+                        tbt_ms: 12,
+                        long_task_count: 1,
+                        layout_ms: 8,
+                        script_ms: 15,
+                        render_total_ms: 68,
+                    })
+                } else {
+                    .None
+                }
+                return BrowserFetchResult {
+                    ok: true,
+                    html: html_body.clone(),
+                    fetch_ms: 5,
+                    error: .None,
+                    vitals: vitals_opt,
+                }
+            }
+        }
+        BrowserFetchResult {
+            ok: false,
+            html: "",
+            fetch_ms: 1,
+            error: .Some("stub browser page not found: $url"),
+        }
+    }
+}
+
+priv fn stub_html_route(path: str, status: u16, body: str) -> http.StubRoute {
+    let h = http.ClientHeaders.new()
+    h.set("Content-Type", "text/html; charset=utf-8") ?? ()
+    http.StubRoute {
+        method: .None,
+        matcher: .Exact { path: path.clone() },
+        reply: .Ok { status, headers: h, body: std.bytes.of_str(body) },
+    }
+}
+
+priv fn stub_html_route_headers(path: str, status: u16, extra: [(str, str)], body: str) -> http.StubRoute {
+    let h = http.ClientHeaders.new()
+    h.set("Content-Type", "text/html; charset=utf-8") ?? ()
+    for (k, v) in extra {
+        h.set(k, v) ?? ()
+    }
+    http.StubRoute {
+        method: .None,
+        matcher: .Exact { path: path.clone() },
+        reply: .Ok { status, headers: h, body: std.bytes.of_str(body) },
+    }
+}
+
+priv fn stub_text_route(path: str, status: u16, ct: str, body: str) -> http.StubRoute {
+    let h = http.ClientHeaders.new()
+    h.set("Content-Type", ct) ?? ()
+    http.StubRoute {
+        method: .None,
+        matcher: .Exact { path: path.clone() },
+        reply: .Ok { status, headers: h, body: std.bytes.of_str(body) },
+    }
+}
+
+priv fn stub_redirect_route(path: str, status: u16, location: str) -> http.StubRoute {
+    let h = http.ClientHeaders.new()
+    h.set("Location", location) ?? ()
+    http.StubRoute {
+        method: .None,
+        matcher: .Exact { path: path.clone() },
+        reply: .Ok { status, headers: h, body: [] },
+    }
+}
+
+priv fn stub_url_route(url: str, status: u16, ct: str, body: str) -> http.StubRoute {
+    let h = http.ClientHeaders.new()
+    h.set("Content-Type", ct) ?? ()
+    http.StubRoute {
+        method: .None,
+        matcher: .Url { url: url.clone() },
+        reply: .Ok { status, headers: h, body: std.bytes.of_str(body) },
+    }
+}
+
+priv fn stub_tls_error_route(path: str) -> http.StubRoute {
+    http.StubRoute {
+        method: .None,
+        matcher: .Exact { path: path.clone() },
+        reply: .Err { kind: .Tls { kind: .Handshake, detail: "Alert { code: 40 } (TLS 1.2 only)" } },
+    }
+}
+
+priv fn has_issue_code(issues: [IssueRecord], code: str) -> bool {
+    for iss in issues {
+        if iss.code == code { return true }
+    }
+    false
+}
+
+priv fn has_issue_for(issues: [IssueRecord], code: str, url_substr: str) -> bool {
+    for iss in issues {
+        if iss.code == code {
+            if iss.url is .Some(u) {
+                if u.contains(url_substr) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn has_issue_exact(issues: [IssueRecord], code: str, exact_url: str) -> bool {
+    for iss in issues {
+        if iss.code == code {
+            if iss.url is .Some(u) {
+                if u == exact_url { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn make_filler_body(seed_word: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    for i in 0..40 {
+        out.push_str("$seed_word technical seo geo structured data verification paragraph $i ")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn build_full_stub_routes(regress_v2: bool) -> Vec<http.StubRoute> {
+    let robots_txt = """
+    User-agent: GPTBot
+    Disallow: /
+
+    User-agent: *
+    Disallow: /private/
+    Sitemap: https://demo.test/sitemap.xml
+    """
+    let sitemap_xml = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <url><loc>https://demo.test/</loc></url>
+      <url><loc>https://demo.test/about</loc></url>
+      <url><loc>https://demo.test/orphan</loc></url>
+      <url><loc>https://demo.test/noindex-page</loc></url>
+    </urlset>
+    """
+    let filler = make_filler_body("home")
+    let about_filler = make_filler_body("about")
+    let home_schema = if regress_v2 {
+        ""
+    } else {
+        "<script type=\"application/ld+json\">{\"@type\":\"Organization\",\"name\":\"Demo Co\",\"url\":\"https://demo.test/\"}</script>"
+    }
+    let home_robots = if regress_v2 { "<meta name=\"robots\" content=\"noindex\">" } else { "" }
+    let home_html = """
+    <html lang="en">
+      <head>
+        <title>Demo Site Home Page Title</title>
+        <meta name="description" content="Demo site overview and product summary.">
+        <meta property="og:title" content="Demo Home">
+        <meta property="og:image" content="https://demo.test/og.png">
+        <meta name="twitter:card" content="summary_large_image">
+        <link rel="canonical" href="https://demo.test/">
+        $home_robots
+        $home_schema
+      </head>
+      <body>
+        <h1>Welcome to Demo</h1>
+        <p>$filler price=$$99 must-exist-marker</p>
+        <a href="/about">About</a>
+        <a href="/old-chain">Old Chain</a>
+        <a href="/loop-a">Loop</a>
+        <a href="/missing">Broken</a>
+        <a href="/private/secret">Blocked</a>
+        <a href="/nofollow-hub">NoFollow Hub</a>
+        <a href="https://external.test/dead">External Dead</a>
+      </body>
+    </html>
+    """
+    let about_html = """
+    <html lang="en">
+      <head>
+        <title>About Demo Site Company</title>
+        <meta name="description" content="About Demo Co team and mission.">
+        <meta property="og:title" content="About Demo">
+        <meta property="og:image" content="https://demo.test/og.png">
+        <meta name="twitter:card" content="summary">
+        <link rel="canonical" href="https://demo.test/about">
+      </head>
+      <body>
+        <h1>About Us</h1>
+        <p>$about_filler</p>
+        <img src="https://demo.test/team.jpg">
+        <img src="http://insecure.cdn.test/logo.png" alt="Logo" width="100" height="40">
+        <a href="/">Home</a>
+      </body>
+    </html>
+    """
+    let nf_html = """
+    <html lang="en">
+      <head>
+        <title>NoFollow Hub Page Title</title>
+        <meta name="robots" content="nofollow">
+      </head>
+      <body>
+        <h1>Hub</h1>
+        <a href="/should-not-follow">Do Not Crawl</a>
+      </body>
+    </html>
+    """
+    let final_html = "<html><head><title>Final Redirect Target Page</title></head><body><h1>Final</h1><p>$filler</p></body></html>"
+    let orphan_html = "<html><head><title>Orphan Sitemap Only Page</title></head><body><h1>Orphan</h1><p>$about_filler</p></body></html>"
+    let noindex_html = "<html><head><title>Noindex Page Title Here</title><meta name=\"robots\" content=\"noindex\"></head><body><h1>Noindex</h1></body></html>"
+
+    let about_status: u16 = if regress_v2 { 500 } else { 200 }
+    [
+        stub_text_route("/robots.txt", 200, "text/plain", robots_txt),
+        stub_text_route("/llms.txt", 404, "text/plain", ""),
+        stub_text_route("/sitemap.xml", 200, "application/xml", sitemap_xml),
+        stub_html_route_headers("/", 200, [("Strict-Transport-Security", "max-age=31536000"), ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", "default-src 'self'")], home_html),
+        stub_html_route("/about", about_status, about_html),
+        stub_html_route("/nofollow-hub", 200, nf_html),
+        stub_html_route("/should-not-follow", 200, "<html><head><title>Must Never Be Crawled</title></head><body><h1>Nope</h1></body></html>"),
+        stub_redirect_route("/old-chain", 301, "/mid-chain"),
+        stub_redirect_route("/mid-chain", 302, "/final"),
+        stub_html_route("/final", 200, final_html),
+        stub_redirect_route("/loop-a", 302, "/loop-b"),
+        stub_redirect_route("/loop-b", 302, "/loop-a"),
+        stub_html_route("/missing", 404, "<h1>Not Found</h1>"),
+        stub_html_route("/orphan", 200, orphan_html),
+        stub_html_route("/noindex-page", 200, noindex_html),
+        stub_url_route("https://demo.test/team.jpg", 404, "image/jpeg", ""),
+        stub_url_route("https://external.test/dead", 404, "text/html", ""),
+    ]
+}

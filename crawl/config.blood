@@ -1,0 +1,398 @@
+/// Crawler configuration ([[CrawlConfig]]), fluent builder helpers, upfront regex/CSS validation,
+/// and lock-free per-worker custom search & extraction execution.
+namespace bleedingfrog
+
+/// Complete configuration for a spider, List Mode, or `--resume` crawl.
+pub struct CrawlConfig {
+    pub seed_url: str
+    pub list_urls: Vec<str> = []
+    pub resume_from: Option<str> = .None
+    pub out_path: str = "./crawl.db"
+    pub overwrite: bool = true
+    pub max_pages: u64 = 500
+    pub max_depth: u64 = 10
+    pub concurrency: u64 = 16
+    pub delay_ms: u64 = 200
+    pub timeout_ms: u64 = 15_000
+    pub max_bytes: u64 = 4_194_304
+    pub max_redirects: u64 = 10
+    pub max_retries: u64 = 2
+    pub slow_page_ms: u64 = 2_000
+    pub large_html_bytes: u64 = 524_288
+    pub user_agent: str = "BleedingFrog/0.1 (+https://github.com/DreamwareDevelopment/BleedingFrog)"
+    pub custom_headers: Vec<(str, str)> = []
+    pub allow_subdomains: bool = false
+    pub strip_query: QueryStripMode = .Tracking
+    pub check_external: bool = false
+    pub check_images: bool = false
+    pub allow_http: bool = false
+    pub allow_private_ips: bool = false
+    pub respect_robots: bool = true
+    pub use_js: bool = false
+    pub collect_vitals: bool = false
+    pub vitals_limit: u64 = 0
+    pub wait_until: str = "settled"
+    pub wait_selector: Option<str> = .None
+    pub diff_js_limit: u64 = 0
+    pub browser_fallback: bool = true
+    pub browser_bin: Option<str> = .None
+    pub cookies: Vec<str> = []
+    pub cookie_file: Option<str> = .None
+    pub cookie_jar_path: Option<str> = .None
+    pub bearer_token: Option<str> = .None
+    pub basic_auth: Option<str> = .None
+    pub login_url: Option<str> = .None
+    pub login_body: Option<str> = .None
+    pub login_content_type: str = "application/x-www-form-urlencoded"
+    pub proxy_url: Option<str> = .None
+    pub no_proxy: Vec<str> = []
+    pub batch_flush_pages: u64 = 250
+    pub include_patterns: Vec<str> = []
+    pub exclude_patterns: Vec<str> = []
+    pub grep_patterns: Vec<str> = []
+    pub grep_missing_patterns: Vec<str> = []
+    pub extract_rules: Vec<(str, str)> = []
+    pub selector_rules: Vec<CssSelectorRule> = []
+}
+
+/// Construct a default [[CrawlConfig]] targeting `seed_url`.
+pub fn CrawlConfig.for_url(seed_url: str) -> CrawlConfig {
+    CrawlConfig { seed_url: seed_url.clone() }
+}
+
+/// Fluent helper setting `max_pages`.
+pub fn CrawlConfig.with_max_pages(move config: CrawlConfig, max_pages: u64) -> CrawlConfig {
+    config.max_pages = max_pages
+    config
+}
+
+/// Fluent helper setting `concurrency`.
+pub fn CrawlConfig.with_concurrency(move config: CrawlConfig, concurrency: u64) -> CrawlConfig {
+    config.concurrency = concurrency
+    config
+}
+
+/// Fluent helper setting `delay_ms`.
+pub fn CrawlConfig.with_delay_ms(move config: CrawlConfig, delay_ms: u64) -> CrawlConfig {
+    config.delay_ms = delay_ms
+    config
+}
+
+/// Fluent helper configuring `--resume` from an existing crawl snapshot.
+pub fn CrawlConfig.with_resume_from(move config: CrawlConfig, db_path: str) -> CrawlConfig {
+    config.resume_from = .Some(db_path.clone())
+    config
+}
+
+priv struct CompiledCustomRules {
+    includes: Vec<regex.Matcher>
+    excludes: Vec<regex.Matcher>
+    greps: Vec<(str, regex.Matcher)>
+    grep_missing: Vec<(str, regex.Matcher)>
+    extracts: Vec<(str, regex.Matcher)>
+}
+
+/// Returns `true` if `s` contains CR, LF, NUL, or any other ASCII control byte (`< 0x20` or `0x7f`).
+pub fn contains_ctl_or_crlf(s: str) -> bool {
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b < 0x20 || b == 0x7f { return true }
+    }
+    false
+}
+
+/// Returns `true` when `name` is a valid non-empty RFC 9110 HTTP header token name.
+pub fn is_valid_http_header_name(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len == 0 { return false }
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' ||
+            b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' ||
+            b == '`' || b == '|' || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Returns `true` when `val` contains no CR/LF/NUL or forbidden control bytes (HTAB `0x09` allowed).
+pub fn is_valid_http_header_value(val: str) -> bool {
+    let bytes: [u8] = val
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if (b < 0x20 && b != '\t') || b == 0x7f { return false }
+    }
+    true
+}
+
+priv fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let bytes: [u8] = s
+    let found: Option<u64> = .None
+    for i in 0..bytes.len {
+        if bytes[i] == target { found = .Some(i) }
+    }
+    found
+}
+
+/// Redact embedded `user:pass@` credentials from any URL before logging, returning errors, or storing in SQLite.
+/// Uses the last `@` in the authority so passwords containing `@` are fully redacted.
+pub fn redact_url_userinfo(raw: str) -> str {
+    let sep = raw.find("://") catch { std.NotFound {} => return raw.clone() }
+    let after = sep + 3
+    let rest = raw[after..raw.len()].clone()
+    let slash = rest.find("/") catch { std.NotFound {} => rest.len() }
+    let auth = rest[0..slash].clone()
+    let at_idx = match rfind_byte(auth, '@') {
+        .Some(idx) => idx,
+        .None => return raw.clone(),
+    }
+    let prefix = raw[0..after].clone()
+    let suffix = rest[(at_idx + 1)..rest.len()].clone()
+    "${prefix}***@${suffix}"
+}
+
+/// Populate optional crawl credentials/proxy from CLI-only environment variables
+/// (`BLEEDINGFROG_BEARER_TOKEN`, `BLEEDINGFROG_BASIC_AUTH`, `BLEEDINGFROG_PROXY`)
+/// so operators can avoid exposing secrets in shell history or process `argv`.
+pub fn apply_crawl_env_defaults(mut config: CrawlConfig) needs { std.sys.Env } {
+    if config.bearer_token is .None {
+        if std.sys.Env.var("BLEEDINGFROG_BEARER_TOKEN") is .Some(v) {
+            if !v.is_empty() { config.bearer_token = .Some(v) }
+        }
+    }
+    if config.basic_auth is .None {
+        if std.sys.Env.var("BLEEDINGFROG_BASIC_AUTH") is .Some(v) {
+            if !v.is_empty() { config.basic_auth = .Some(v) }
+        }
+    }
+    if config.proxy_url is .None {
+        if std.sys.Env.var("BLEEDINGFROG_PROXY") is .Some(v) {
+            if !v.is_empty() { config.proxy_url = .Some(v) }
+        }
+    }
+}
+
+/// Validate all regex patterns (`--include`, `--exclude`, `--grep`, `--grep-missing`, `--extract`),
+/// CSS selectors (`--select`), headers, credentials, proxy specs, and browser flags upfront
+/// before starting any network requests.
+pub fn validate_crawl_config(config: CrawlConfig) fails { Error } {
+    let opts = regex.CompileOptions { budget: .Runtime }
+    for pat in config.include_patterns {
+        match try regex.Matcher.compile(pat, opts) {
+            .Ok(_) => (),
+            .Err(_) => fail Error.invalid_regex("invalid --include regex: $pat"),
+        }
+    }
+    for pat in config.exclude_patterns {
+        match try regex.Matcher.compile(pat, opts) {
+            .Ok(_) => (),
+            .Err(_) => fail Error.invalid_regex("invalid --exclude regex: $pat"),
+        }
+    }
+    for pat in config.grep_patterns {
+        match try regex.Matcher.compile(pat, opts) {
+            .Ok(_) => (),
+            .Err(_) => fail Error.invalid_regex("invalid --grep regex: $pat"),
+        }
+    }
+    for pat in config.grep_missing_patterns {
+        match try regex.Matcher.compile(pat, opts) {
+            .Ok(_) => (),
+            .Err(_) => fail Error.invalid_regex("invalid --grep-missing regex: $pat"),
+        }
+    }
+    for (name, pat) in config.extract_rules {
+        match try regex.Matcher.compile(pat, opts) {
+            .Ok(_) => (),
+            .Err(_) => fail Error.invalid_regex("invalid --extract regex for '$name': $pat"),
+        }
+    }
+    for sr in config.selector_rules {
+        if !validate_css_selector(sr.raw_selector) {
+            fail Error.invalid_selector("invalid --select CSS selector for '${sr.name}': ${sr.raw_selector}")
+        }
+    }
+    if contains_ctl_or_crlf(config.user_agent) {
+        fail Error.invalid_input("invalid --user-agent: control characters or CRLF are forbidden")
+    }
+    if !is_valid_http_header_value(config.login_content_type) {
+        fail Error.invalid_input("invalid --login-content-type: control characters or CRLF are forbidden")
+    }
+    for (hn, hv) in config.custom_headers {
+        if !is_valid_http_header_name(hn) {
+            fail Error.invalid_input("invalid -H header name '$hn'")
+        }
+        if !is_valid_http_header_value(hv) {
+            fail Error.invalid_input("invalid -H header value for '$hn': control characters or CRLF are forbidden")
+        }
+    }
+    if config.bearer_token is .Some(tok) {
+        if contains_ctl_or_crlf(tok) {
+            fail Error.invalid_input("invalid --bearer token: control characters or CRLF are forbidden")
+        }
+    }
+    if config.basic_auth is .Some(ba) {
+        if contains_ctl_or_crlf(ba) {
+            fail Error.invalid_input("invalid --basic-auth credentials: control characters or CRLF are forbidden")
+        }
+    }
+    for ck in config.cookies {
+        if contains_ctl_or_crlf(ck) {
+            fail Error.invalid_input("invalid --cookie: control characters or CRLF are forbidden")
+        }
+    }
+    if config.cookie_file is .Some(cf) {
+        if contains_ctl_or_crlf(cf) || cf.trim().starts_with("-") {
+            fail Error.invalid_input("invalid --cookie-file path")
+        }
+    }
+    if config.cookie_jar_path is .Some(jp) {
+        if contains_ctl_or_crlf(jp) || jp.trim().starts_with("-") {
+            fail Error.invalid_input("invalid --cookie-jar path")
+        }
+    }
+    if config.wait_selector is .Some(ws) {
+        if contains_ctl_or_crlf(ws) || ws.trim().starts_with("-") {
+            fail Error.invalid_input("invalid --wait-for selector")
+        }
+    }
+    let wu = config.wait_until.trim()
+    if !wu.is_empty() && wu != "settled" && wu != "load" && wu != "domcontentloaded" &&
+        wu != "networkidle0" && wu != "networkidle2" {
+        fail Error.invalid_input("invalid --wait-until '$wu' (use settled|load|domcontentloaded|networkidle0|networkidle2)")
+    }
+    if config.proxy_url is .Some(px) {
+        if contains_ctl_or_crlf(px) || parse_proxy_spec(px) is .None {
+            fail Error.invalid_input("invalid --proxy '${redact_url_userinfo(px)}' (use http://, https://, or socks5://)")
+        }
+    }
+    for np in config.no_proxy {
+        if contains_ctl_or_crlf(np) {
+            fail Error.invalid_input("invalid --no-proxy entry: control characters or CRLF are forbidden")
+        }
+    }
+    if config.login_url is .Some(lu) {
+        if normalize_seed_url(lu, config.allow_http, .None) is .None {
+            fail Error.invalid_input("invalid or disallowed --login-url '$lu'")
+        }
+    }
+}
+
+priv fn compile_worker_rules(config: CrawlConfig) -> CompiledCustomRules {
+    let opts = regex.CompileOptions { budget: .Runtime }
+    let includes: Vec<regex.Matcher> = []
+    for pat in config.include_patterns {
+        if (try regex.Matcher.compile(pat, opts)) is .Ok(m) {
+            includes.push(m)
+        }
+    }
+    let excludes: Vec<regex.Matcher> = []
+    for pat in config.exclude_patterns {
+        if (try regex.Matcher.compile(pat, opts)) is .Ok(m) {
+            excludes.push(m)
+        }
+    }
+    let greps: Vec<(str, regex.Matcher)> = []
+    for pat in config.grep_patterns {
+        if (try regex.Matcher.compile(pat, opts)) is .Ok(m) {
+            greps.push((pat.clone(), m))
+        }
+    }
+    let grep_missing: Vec<(str, regex.Matcher)> = []
+    for pat in config.grep_missing_patterns {
+        if (try regex.Matcher.compile(pat, opts)) is .Ok(m) {
+            grep_missing.push((pat.clone(), m))
+        }
+    }
+    let extracts: Vec<(str, regex.Matcher)> = []
+    for (name, pat) in config.extract_rules {
+        if (try regex.Matcher.compile(pat, opts)) is .Ok(m) {
+            extracts.push((name.clone(), m))
+        }
+    }
+    CompiledCustomRules { includes, excludes, greps, grep_missing, extracts }
+}
+
+priv fn url_passes_scope_filters(url: str, rules: CompiledCustomRules) -> bool {
+    if rules.includes.is_empty() && rules.excludes.is_empty() {
+        return true
+    }
+    let ubytes = std.bytes.of_str(url)
+    if !rules.includes.is_empty() {
+        let matched = for m in rules.includes {
+            if regex.is_match_bytes(m, ubytes.view_of()) { break true }
+        } else {
+            false
+        }
+        if !matched { return false }
+    }
+    for m in rules.excludes {
+        if regex.is_match_bytes(m, ubytes.view_of()) { return false }
+    }
+    true
+}
+
+priv fn run_custom_rules_on_body(
+    pid: i64,
+    url: str,
+    body_bytes: [u8],
+    rules: CompiledCustomRules,
+) -> Vec<CustomMatchRecord> {
+    let out: Vec<CustomMatchRecord> = []
+    if rules.greps.is_empty() && rules.grep_missing.is_empty() && rules.extracts.is_empty() {
+        return out
+    }
+    let body_text = std.text.from_utf8_slice(body_bytes) ?? ""
+
+    for (pat, m) in rules.greps {
+        if regex.find_bytes(m, body_bytes) is .Some(sp) {
+            let end = if sp.hi - sp.lo > 200 { sp.lo + 200 } else { sp.hi }
+            let snippet = std.text.from_utf8_slice(body_bytes[sp.lo..end]) ?? ""
+            out.push(CustomMatchRecord {
+                page_id: pid,
+                url: url.clone(),
+                rule_name: pat.clone(),
+                kind: CustomMatchKind.Grep.as_str(),
+                matched: true,
+                value: snippet,
+            })
+        }
+    }
+    for (pat, m) in rules.grep_missing {
+        if !regex.is_match_bytes(m, body_bytes) {
+            out.push(CustomMatchRecord {
+                page_id: pid,
+                url: url.clone(),
+                rule_name: pat.clone(),
+                kind: CustomMatchKind.GrepMissing.as_str(),
+                matched: false,
+                value: "",
+            })
+        }
+    }
+    for (name, m) in rules.extracts {
+        if !body_text.is_empty() {
+            if regex.Matcher.captures(m, body_text) is .Some(caps) {
+                let val = match caps.group(1) {
+                    .Some((lo, hi)) => body_text[lo..hi].clone(),
+                    .None => match caps.group(0) {
+                        .Some((lo, hi)) => body_text[lo..hi].clone(),
+                        .None => "",
+                    },
+                }
+                let clipped = if val.len() > 240 { val[0..val.floor_char_boundary(240)].clone() } else { val }
+                out.push(CustomMatchRecord {
+                    page_id: pid,
+                    url: url.clone(),
+                    rule_name: name.clone(),
+                    kind: CustomMatchKind.Extract.as_str(),
+                    matched: true,
+                    value: clipped,
+                })
+            }
+        }
+    }
+    out
+}

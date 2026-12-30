@@ -1,0 +1,651 @@
+/// Comprehensive offline tests for Bleeding Frog enterprise & enrichment capabilities:
+/// - Automatic TLS 1.2 fallback & `--no-browser-fallback` opt-out
+/// - SPA rendering + `blood-browser` lab Web Vitals JSON parsing & persistence
+/// - RFC 6265 CookieJar (Netscape/JSON/key-val), Basic/Bearer auth, `--login-url` session bootstrap
+/// - Proxy URL parsing, `NO_PROXY` matching, and fail-closed proxy enforcement
+/// - Compact 128-bit `SeenUrlSet`, packed `u32` CSR PageRank/BFS, and streaming WAL + chunked frontier
+/// - Enrichment engine (PSI/CrUX, GSC, GA4, Ahrefs live API + CSV), CWV rules, and triage/report boost
+namespace bleedingfrog
+
+test "crawl: automatic TLS 1.2 fallback recovers by default and honors browser_fallback=false opt-out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<html><head><title>Legacy TLS 1.2 Fallback Page</title><meta name=\"description\" content=\"Recovered automatically via blood-browser.\"></head><body><h1>Recovered</h1><p>${make_filler_body("tls_auto")}</p></body></html>"
+
+        let routes1: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            http.StubRoute {
+                method: .None,
+                matcher: .Exact { path: "/" },
+                reply: .Err {
+                    kind: .Tls { kind: .Handshake, detail: "server offered TLS 1.2 only" },
+                },
+            },
+        ]
+        provide {
+            http.Client.Stub(http.ClientStubConfig { routes: move routes1 }),
+            Browser.Stub([("https://tls12-auto.test/", html.clone())]),
+        } {
+            // Default CrawlConfig.for_url has browser_fallback == true
+            let cfg = CrawlConfig.for_url("https://tls12-auto.test/").with_max_pages(5).with_concurrency(1).with_delay_ms(0)
+            assert cfg.browser_fallback
+            let snap = run_crawl(cfg)?
+            assert snap.pages.len() == 1
+            assert snap.pages[0].status == 200
+            assert snap.pages[0].transport == Transport.BloodBrowser.as_str()
+            assert snap.pages[0].title == .Some("Legacy TLS 1.2 Fallback Page")
+        }
+
+        // Opt-out via browser_fallback = false keeps the TLS failure surfaced
+        let routes2: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            http.StubRoute {
+                method: .None,
+                matcher: .Exact { path: "/" },
+                reply: .Err {
+                    kind: .Tls { kind: .Handshake, detail: "server offered TLS 1.2 only" },
+                },
+            },
+        ]
+        provide {
+            http.Client.Stub(http.ClientStubConfig { routes: move routes2 }),
+            Browser.Stub([("https://tls12-optout.test/", html)]),
+        } {
+            let cfg = CrawlConfig.for_url("https://tls12-optout.test/").with_max_pages(5).with_concurrency(1).with_delay_ms(0)
+            cfg.browser_fallback = false
+            let snap = run_crawl(cfg)?
+            assert snap.pages.len() == 1
+            assert snap.pages[0].status == 0
+            assert has_issue_code(snap.issues.view_of(), "http.tls12_only")
+        }
+    }
+}
+
+test "crawl: blood-browser render JSON parser extracts SPA HTML and lab Web Vitals into page_vitals" {
+    let raw_json = """
+    {"url":"https://spa.test/","status":200,"data":{"html":"<html><head><title>Hydrated SPA Page</title></head><body><h1>Hydrated</h1></body></html>","data":{"fcp_ms":145,"lcp_ms":390,"ttfb_ms":38,"tbt_ms":14,"long_tasks":1}},"timings":{"layout":3400,"script":7200,"total":72200}}
+    """
+    let parsed = parse_browser_render_json(raw_json, 72)
+    assert parsed.ok
+    assert parsed.html.contains("Hydrated SPA Page")
+    match parsed.vitals {
+        .Some(v) => {
+            assert v.fcp_ms == .Some(145)
+            assert v.lcp_ms == .Some(390)
+            assert v.ttfb_ms == .Some(38)
+            assert v.tbt_ms == 14 && v.long_task_count == 1
+            assert v.layout_ms == 3 && v.script_ms == 7 && v.render_total_ms == 72
+        },
+        .None => assert false,
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bf-vitals-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let db_path = std.path.join(td.path(), "vitals.db")
+
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+        ]
+        let spa_html = "<html><head><title>Hydrated SPA Showcase</title><meta name=\"description\" content=\"Full SPA hydration with lab vitals.\"></head><body><h1>SPA</h1><p>${make_filler_body("spa_vitals")}</p></body></html>"
+        provide {
+            http.Client.Stub(http.ClientStubConfig { routes: move routes }),
+            Browser.Stub([("https://spa-vitals.test/", spa_html)]),
+        } {
+            let cfg = CrawlConfig.for_url("https://spa-vitals.test/").with_max_pages(5).with_concurrency(1).with_delay_ms(0)
+            cfg.use_js = true
+            cfg.collect_vitals = true
+            let sum = run_crawl_to_db(cfg, db_path)?
+            assert sum.pages_crawled == 1
+
+            let csv_v = export_table_csv(db_path, "vitals", false)?
+            assert csv_v.contains("fcp_ms") && csv_v.contains("180") && csv_v.contains("420")
+            let md = generate_markdown_report(db_path, false)?
+            assert md.contains("Local Lab Web Vitals") && md.contains("420ms")
+        }
+    }
+}
+
+test "session: RFC 4648 base64, auth headers, multi-format cookies, and session login jar propagation" {
+    assert encode_base64(std.bytes.of_str("user:pass").view_of()) == "dXNlcjpwYXNz"
+    assert encode_base64(std.bytes.of_str("f").view_of()) == "Zg=="
+    assert encode_base64(std.bytes.of_str("fo").view_of()) == "Zm8="
+    assert encode_base64(std.bytes.of_str("foo").view_of()) == "Zm9v"
+
+    let cfg_b = CrawlConfig.for_url("https://auth.test/")
+    cfg_b.bearer_token = .Some("tok-xyz")
+    let hdrs_b = build_effective_headers_for_url(cfg_b, "https://auth.test/", .Some("https://auth.test"))
+    assert hdrs_b.len() == 1 && hdrs_b[0] == ("Authorization", "Bearer tok-xyz")
+
+    let cfg_ba = CrawlConfig.for_url("https://auth.test/")
+    cfg_ba.basic_auth = .Some("user:pass")
+    let hdrs_ba = build_effective_headers_for_url(cfg_ba, "https://auth.test/", .Some("https://auth.test"))
+    assert hdrs_ba.len() == 1 && hdrs_ba[0] == ("Authorization", "Basic dXNlcjpwYXNz")
+
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let td = std.r#test.TempDir.with_prefix("bf-cookies-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let jar_path = std.path.join(td.path(), "jar.json")
+
+        let jar = http.CookieJar.with_key(make_sip_key()?)
+        let netscape = "# Netscape HTTP Cookie File\n.auth.test\tTRUE\t/\tTRUE\t2000000000\tns_sid\tval123\n"
+        assert load_cookies_text_into_jar(mut jar, netscape, "auth.test", true, 1_700_000_000) == 1
+        let json_arr = "[{\"name\":\"j_sid\",\"value\":\"abc\",\"domain\":\"auth.test\",\"path\":\"/\",\"secure\":true}]"
+        assert load_cookies_text_into_jar(mut jar, json_arr, "auth.test", true, 1_700_000_000) == 1
+        let kv = "plain_ck=hello\n"
+        assert load_cookies_text_into_jar(mut jar, kv, "auth.test", true, 1_700_000_000) == 1
+
+        let shared_jar = std.sync.Shared.new_mutex<http.CookieJar>(move jar)
+        defer std.sync.Shared.release_mutex(move shared_jar)
+
+        // Pre-crawl login POST captures Set-Cookie into the shared RFC 6265 CookieJar
+        let login_hdrs = http.ClientHeaders.new()
+        login_hdrs.set("Set-Cookie", "session_id=live_login_tok; Path=/; Secure") ?? ()
+        let routes: Vec<http.StubRoute> = [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/login" },
+                reply: .Ok { status: 200, headers: login_hdrs, body: std.bytes.of_str("ok") },
+            },
+        ]
+        provide {
+            http.Client.Stub(http.ClientStubConfig { routes: move routes }),
+            http.Client.Cookies(shared_jar),
+        } {
+            let lcfg = CrawlConfig.for_url("https://auth.test/")
+            lcfg.login_url = .Some("https://auth.test/login")
+            lcfg.login_body = .Some("u=admin&p=test")
+            run_session_login(lcfg)?
+        }
+
+        save_shared_cookie_jar(shared_jar, "https://auth.test/", jar_path)?
+        let saved = std.sys.Fs.read_text(jar_path)?
+        assert saved.contains("session_id") && saved.contains("live_login_tok") && saved.contains("ns_sid")
+    }
+}
+
+test "proxy: proxy parser, NO_PROXY suffix matching, and fail-closed proxy enforcement" {
+    match parse_proxy_spec("http://alice:secret@proxy.corp:3128") {
+        .Some(px) => {
+            assert px.scheme == "http" && px.host == "proxy.corp" && px.port == 3128u16
+            assert px.auth_header == .Some("Basic YWxpY2U6c2VjcmV0")
+        },
+        .None => assert false,
+    }
+    assert parse_proxy_spec("socks5://127.0.0.1:1080") is .Some(_)
+    assert parse_proxy_spec("ftp://bad.test:21") is .None
+
+    let np: Vec<str> = ["localhost", ".internal.corp", "bypass.test:443"]
+    assert host_matches_no_proxy("localhost", np.view_of())
+    assert host_matches_no_proxy("app.internal.corp", np.view_of())
+    assert host_matches_no_proxy("bypass.test", np.view_of())
+    assert !host_matches_no_proxy("evil-internal.corp", np.view_of())
+    assert !host_matches_no_proxy("public.example.com", np.view_of())
+
+    let wire = build_http_proxy_request_wire(
+        "http://target.test/page",
+        "BleedingFrog/0.1",
+        [("X-Custom", "1")],
+        .Some("Basic YWxpY2U6c2VjcmV0"),
+    ) ?? ""
+    assert wire.starts_with("GET http://target.test/page HTTP/1.1\r\n")
+    assert wire.contains("Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n")
+
+    // Fail-closed: HTTPS crawl with --proxy MUST NOT bypass proxy when Browser is unavailable
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_html_route("/", 200, "<html><title>Leaked Direct</title></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let cfg = CrawlConfig.for_url("https://proxied.test/").with_max_pages(5).with_concurrency(1).with_delay_ms(0)
+            cfg.proxy_url = .Some("socks5://127.0.0.1:1080")
+            let snap = run_crawl(cfg)?
+            assert snap.pages.len() == 1
+            assert snap.pages[0].status == 0
+            assert snap.pages[0].fetch_error is .Some(fe) && fe.contains("proxy_requires_browser")
+        }
+    }
+
+    // With NO_PROXY matching host, direct http.Client succeeds normally
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Direct Bypassed Host Page</title></head><body><h1>Direct</h1></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let cfg = CrawlConfig.for_url("https://direct.internal.corp/").with_max_pages(5).with_concurrency(1).with_delay_ms(0)
+            cfg.proxy_url = .Some("socks5://127.0.0.1:1080")
+            cfg.no_proxy = [".internal.corp"]
+            let snap = run_crawl(cfg)?
+            assert snap.pages.len() == 1 && snap.pages[0].status == 200
+        }
+    }
+}
+
+test "scale: packed u32 CSR PageRank, BFS depths, and 128-bit SeenUrlSet invariants" {
+    let seen = SeenUrlSet.new()
+    assert seen.insert("https://scale.test/p/1")
+    assert !seen.insert("https://scale.test/p/1")
+    assert seen.insert("https://scale.test/p/2")
+    assert seen.len() == 2
+
+    // 1000-node hub-and-chain graph in packed u32 CSR (4 bytes/edge)
+    let n: u64 = 1_000
+    let edges: Vec<(u32, u32)> = []
+    for i in 0u64..(n - 1) {
+        edges.push((i.to_u32(), (i + 1).to_u32()))
+        // Every node points back to hub node 0
+        if i > 0 { edges.push((i.to_u32(), 0u32)) }
+    }
+    let csr = build_csr_graph(n, edges.view_of())
+    assert csr.node_count == n && csr.col_indices.len() == edges.len()
+
+    let pr = run_pagerank_csr(csr)
+    assert pr.len() == n
+    let sum = 0.0
+    for v in pr { sum += v }
+    assert sum > 0.99 && sum < 1.01
+    // Hub node 0 must strictly outrank leaf node 999
+    assert pr[0] > pr[999]
+
+    let depths = run_bfs_depths_csr(csr, 0u32)
+    assert depths[0] == 0 && depths[1] == 1 && depths[10] == 10 && depths[999] == 999
+}
+
+test "scale: streaming WAL engine with tiny wave flush + disk frontier spill matches full audit & resume" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let td = std.r#test.TempDir.with_prefix("bf-stream-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let db1 = std.path.join(td.path(), "stream_pass1.db")
+        let db2 = std.path.join(td.path(), "stream_pass2.db")
+
+        let routes1 = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes1 }) } {
+            // batch_flush_pages=2 forces multiple WAL flushes & frontier_queue disk spills/refills
+            let cfg = CrawlConfig.for_url("https://demo.test/").with_max_pages(4).with_concurrency(2).with_delay_ms(0)
+            cfg.batch_flush_pages = 2
+            let sum1 = run_crawl_to_db(cfg, db1)?
+            assert sum1.pages_crawled == 4
+            assert sum1.truncated && sum1.pages_queued > 0
+        }
+
+        // Streaming --resume continues from disk frontier_queue to full graph completion
+        let routes2 = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes2 }) } {
+            let cfg2 = CrawlConfig.for_url("").with_resume_from(db1).with_max_pages(30).with_concurrency(2).with_delay_ms(0)
+            cfg2.batch_flush_pages = 2
+            let sum2 = run_crawl_to_db(cfg2, db2)?
+            assert sum2.pages_crawled >= 7
+            assert !sum2.truncated && sum2.graph_usable
+            assert sum2.error_issues > 0
+
+            let gr = compute_graph_report(db2, 10)?
+            assert gr.graph_usable && gr.internal_edges > 0
+            let tr = compute_triage_report(db2, 10)?
+            assert tr.clusters_total > 0
+            let sc = compute_scorecard(db2)?
+            assert sc.overall_score > 0 && sc.overall_score <= 100
+        }
+    }
+}
+
+test "enrich: joins PSI/CrUX, GSC, GA4, Ahrefs via live stub APIs + boosts triage & report" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let td = std.r#test.TempDir.with_prefix("bf-enrich-api-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let db_path = std.path.join(td.path(), "site.db")
+
+        let crawl_routes = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move crawl_routes }) } {
+            let cfg = CrawlConfig.for_url("https://demo.test/").with_max_pages(20).with_concurrency(2).with_delay_ms(0)
+            let _ = run_crawl_to_db(cfg, db_path)?
+        }
+
+        let before_triage = compute_triage_report(db_path, 20)?
+
+        // Mock PSI v5, GSC Search Analytics, GA4 Data API, and Ahrefs API v3
+        let psi_json = """
+        {"loadingExperience":{"metrics":{"LARGEST_CONTENTFUL_PAINT_MS":{"percentile":4200},"INTERACTION_TO_NEXT_PAINT":{"percentile":240},"CUMULATIVE_LAYOUT_SHIFT_SCORE":{"percentile":18}}},"lighthouseResult":{"categories":{"performance":{"score":0.62},"seo":{"score":0.95},"accessibility":{"score":0.88},"best-practices":{"score":0.91}},"audits":{"largest-contentful-paint":{"numericValue":4100.0},"first-contentful-paint":{"numericValue":1800.0},"total-blocking-time":{"numericValue":310.0},"cumulative-layout-shift":{"numericValue":0.18}}}}
+        """
+        let gsc_json = """
+        {"rows":[{"keys":["https://demo.test/"],"clicks":5200,"impressions":94000,"ctr":0.0553,"position":3.4},{"keys":["https://demo.test/about"],"clicks":1400,"impressions":22000,"ctr":0.0636,"position":6.1}]}
+        """
+        let ga4_json = """
+        {"rows":[{"dimensionValues":[{"value":"/"}],"metricValues":[{"value":"8100"},{"value":"12400"},{"value":"140"},{"value":"0.34"}]}]}
+        """
+        let ahrefs_json = """
+        {"pages":[{"url":"https://demo.test/","url_rating":42,"refdomains":64,"backlinks":310,"sum_traffic":6800}]}
+        """
+
+        let api_routes: Vec<http.StubRoute> = [
+            stub_text_route("/pagespeedonline/v5/runPagespeed", 200, "application/json", psi_json),
+            stub_text_route("/webmasters/v3/sites/sc-domain%3Ademo.test/searchAnalytics/query", 200, "application/json", gsc_json),
+            stub_text_route("/v1beta/properties/123456:runReport", 200, "application/json", ga4_json),
+            stub_text_route("/v3/site-explorer/top-pages", 200, "application/json", ahrefs_json),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move api_routes }) } {
+            let ecfg = EnrichConfig {
+                run_psi: true,
+                psi_limit: 1,
+                gsc_site: .Some("sc-domain:demo.test"),
+                gsc_token: .Some("gsc-tok"),
+                ga4_property: .Some("123456"),
+                ga4_token: .Some("ga4-tok"),
+                ahrefs_target: .Some("demo.test"),
+                ahrefs_token: .Some("ahrefs-tok"),
+            }
+            let sum = enrich_crawl_db(db_path, ecfg)?
+            assert sum.psi_pages == 1
+            assert sum.gsc_matched == 2
+            assert sum.ga4_matched == 1
+            assert sum.ahrefs_matched == 1
+            assert sum.cwv_issues_added == 3
+            assert sum.warnings.is_empty()
+        }
+
+        // Verify CWV issues materialized
+        let iss = load_issues_report(db_path, .None, .None, 200, false)?
+        assert has_issue_code(iss.issues.view_of(), "cwv.poor_lcp")
+        assert has_issue_code(iss.issues.view_of(), "cwv.poor_inp")
+        assert has_issue_code(iss.issues.view_of(), "cwv.poor_cls")
+
+        // Verify triage now surfaces real GSC clicks & Ahrefs referring domains
+        let after_triage = compute_triage_report(db_path, 20)?
+        assert after_triage.raw_issues_total == before_triage.raw_issues_total + 3
+        let saw_clicks = false
+        let saw_refdom = false
+        for cl in after_triage.clusters {
+            if cl.gsc_clicks > 0 { saw_clicks = true }
+            if cl.ref_domains > 0 { saw_refdom = true }
+        }
+        assert saw_clicks && saw_refdom
+
+        // Verify Markdown report includes the new Section 8 enrichment table + CSV export works
+        let md = generate_markdown_report(db_path, false)?
+        assert md.contains("Core Web Vitals, Search Traffic & Authority Enrichments")
+        assert md.contains("5200") && md.contains("4200ms")
+        let exp_csv = export_table_csv(db_path, "enrichments", false)?
+        assert exp_csv.contains("crux_lcp_ms") && exp_csv.contains("psi,gsc,ga4,ahrefs")
+    }
+}
+
+test "enrich: offline CSV imports (GSC, GA4, Ahrefs) work via pkg/csv with zero OAuth" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let td = std.r#test.TempDir.with_prefix("bf-enrich-csv-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let db_path = std.path.join(td.path(), "site.db")
+        let gsc_path = std.path.join(td.path(), "gsc.csv")
+        let ga4_path = std.path.join(td.path(), "ga4.csv")
+        let ahrefs_path = std.path.join(td.path(), "ahrefs.csv")
+
+        let crawl_routes = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move crawl_routes }) } {
+            let cfg = CrawlConfig.for_url("https://demo.test/").with_max_pages(20).with_concurrency(2).with_delay_ms(0)
+            let _ = run_crawl_to_db(cfg, db_path)?
+        }
+
+        std.sys.write_text(gsc_path, "Top pages,Clicks,Impressions,CTR,Position\nhttps://demo.test/,\"1,250\",\"40,000\",3.12%,4.5\n")?
+        std.sys.write_text(ga4_path, "Page path,Sessions,Views,Conversions,Bounce rate\n/,3400,5100,88,28.5%\n")?
+        std.sys.write_text(ahrefs_path, "Target URL,URL Rating,Referring domains,Backlinks,Organic traffic\nhttps://demo.test/,38,51,290,4100\n")?
+
+        let empty_routes: Vec<http.StubRoute> = []
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move empty_routes }) } {
+            let ecfg = EnrichConfig {
+                gsc_csv: .Some(gsc_path),
+                ga4_csv: .Some(ga4_path),
+                ahrefs_csv: .Some(ahrefs_path),
+            }
+            let sum = enrich_crawl_db(db_path, ecfg)?
+            assert sum.pages_enriched == 1
+            assert sum.gsc_matched == 1 && sum.ga4_matched == 1 && sum.ahrefs_matched == 1
+            assert sum.warnings.is_empty()
+        }
+
+        let q = query_db_json(db_path, "SELECT gsc_clicks, gsc_ctr_bp, ga4_sessions, ga4_conversions, ahrefs_ref_domains, sources_csv FROM page_enrichments;")?
+        assert q.contains("1250") && q.contains("312") && q.contains("3400") && q.contains("88") && q.contains("51") && q.contains("gsc,ga4,ahrefs")
+    }
+}
+
+test "scale: streaming WAL crawl achieves exact audit, graph, scorecard, and triage parity with in-memory crawl" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let td = std.r#test.TempDir.with_prefix("bf-parity-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let mem_db = std.path.join(td.path(), "inmem.db")
+        let wal_db = std.path.join(td.path(), "stream.db")
+
+        let routes_mem = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes_mem }) } {
+            let cfg = CrawlConfig {
+                seed_url: "https://demo.test/",
+                out_path: mem_db.clone(),
+                max_pages: 50,
+                delay_ms: 0,
+                concurrency: 2,
+                check_external: true,
+                check_images: true,
+                grep_patterns: ["price=\\$[0-9]+"],
+                grep_missing_patterns: ["must-exist-marker"],
+                extract_rules: [("plan_price", "price=\\$([0-9]+)")],
+                batch_flush_pages: 0,
+            }
+            let snap = run_crawl(cfg)?
+            save_crawl_snapshot(mem_db, true, snap)?
+        }
+
+        let routes_wal = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes_wal }) } {
+            let cfg = CrawlConfig {
+                seed_url: "https://demo.test/",
+                out_path: wal_db.clone(),
+                max_pages: 50,
+                delay_ms: 0,
+                concurrency: 2,
+                check_external: true,
+                check_images: true,
+                grep_patterns: ["price=\\$[0-9]+"],
+                grep_missing_patterns: ["must-exist-marker"],
+                extract_rules: [("plan_price", "price=\\$([0-9]+)")],
+                batch_flush_pages: 2,
+            }
+            let _ = run_crawl_to_db(cfg, wal_db)?
+        }
+
+        let iss_mem = load_issues_report(mem_db, .None, .None, 500, false)?
+        let iss_wal = load_issues_report(wal_db, .None, .None, 500, false)?
+        let (me, mw, mi) = count_issue_severities(iss_mem.issues.view_of())
+        let (we, ww, wi) = count_issue_severities(iss_wal.issues.view_of())
+        assert me == we && mw == ww && mi == wi
+
+        let sig_mem = ["${x.code}|${x.severity}|${x.url ?? ""}" for x in iss_mem.issues]
+        let sig_wal = ["${x.code}|${x.severity}|${x.url ?? ""}" for x in iss_wal.issues]
+        sig_mem.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        sig_wal.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        assert sig_mem == sig_wal
+
+        let g_mem = compute_graph_report(mem_db, 20)?
+        let g_wal = compute_graph_report(wal_db, 20)?
+        assert g_mem.pages_crawled == g_wal.pages_crawled
+        assert g_mem.internal_edges == g_wal.internal_edges
+        assert g_mem.external_edges == g_wal.external_edges
+        assert g_mem.orphan_count == g_wal.orphan_count
+        assert g_mem.reachable_from_seed == g_wal.reachable_from_seed
+
+        let sc_mem = compute_scorecard(mem_db)?
+        let sc_wal = compute_scorecard(wal_db)?
+        assert sc_mem.overall_score == sc_wal.overall_score
+        assert sc_mem.grade == sc_wal.grade
+
+        let tr_mem = compute_triage_report(mem_db, 30)?
+        let tr_wal = compute_triage_report(wal_db, 30)?
+        assert tr_mem.raw_issues_total == tr_wal.raw_issues_total
+        assert tr_mem.clusters_total == tr_wal.clusters_total
+    }
+}
+
+test "scale: streaming WAL and in-memory crawls agree on case-insensitive duplicate metadata and thin content" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let td = std.r#test.TempDir.with_prefix("bf-dup-thin-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let mem_db = std.path.join(td.path(), "mem_dup.db")
+        let wal_db = std.path.join(td.path(), "wal_dup.db")
+
+        let rich_a = make_filler_body("alpha")
+        let rich_b = make_filler_body("beta")
+        let rich_c = make_filler_body("gamma")
+        let home = "<html><head><title>Shared Landing Title</title><meta name=\"description\" content=\"Shared Landing Description Here.\"></head><body><h1>Home</h1><p>$rich_a</p><a href=\"/dup\">Dup</a><a href=\"/thin\">Thin</a><a href=\"/rich\">Rich</a></body></html>"
+        let dup = "<html><head><title>shared landing title</title><meta name=\"description\" content=\"shared landing description here.\"></head><body><h1>Dup</h1><p>$rich_b</p></body></html>"
+        let thin = "<html><head><title>Unique Thin Page Title</title><meta name=\"description\" content=\"Unique thin description.\"></head><body><h1>Thin</h1><p>Only a few words here.</p></body></html>"
+        let rich = "<html><head><title>Unique Rich Page Title</title><meta name=\"description\" content=\"Unique rich description.\"></head><body><h1>Rich</h1><p>$rich_c</p></body></html>"
+
+        let routes1: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, home),
+            stub_html_route("/dup", 200, dup),
+            stub_html_route("/thin", 200, thin),
+            stub_html_route("/rich", 200, rich),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes1 }) } {
+            let cfg = CrawlConfig.for_url("https://dupcheck.test/").with_max_pages(10).with_concurrency(1).with_delay_ms(0)
+            cfg.batch_flush_pages = 0
+            let snap = run_crawl(cfg)?
+            save_crawl_snapshot(mem_db, true, snap)?
+        }
+
+        let routes2: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, home),
+            stub_html_route("/dup", 200, dup),
+            stub_html_route("/thin", 200, thin),
+            stub_html_route("/rich", 200, rich),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes2 }) } {
+            let cfg = CrawlConfig.for_url("https://dupcheck.test/").with_max_pages(10).with_concurrency(1).with_delay_ms(0)
+            cfg.batch_flush_pages = 2
+            let _ = run_crawl_to_db(cfg, wal_db)?
+        }
+
+        let iss_mem = load_issues_report(mem_db, .None, .None, 200, false)?
+        let iss_wal = load_issues_report(wal_db, .None, .None, 200, false)?
+
+        assert has_issue_code(iss_mem.issues.view_of(), "meta.duplicate_title")
+        assert has_issue_code(iss_wal.issues.view_of(), "meta.duplicate_title")
+        assert has_issue_code(iss_mem.issues.view_of(), "meta.duplicate_description")
+        assert has_issue_code(iss_wal.issues.view_of(), "meta.duplicate_description")
+        assert has_issue_for(iss_mem.issues.view_of(), "content.thin", "/thin")
+        assert has_issue_for(iss_wal.issues.view_of(), "content.thin", "/thin")
+        assert !has_issue_for(iss_wal.issues.view_of(), "content.thin", "/rich")
+
+        let sig_mem = ["${x.code}|${x.severity}|${x.url ?? ""}" for x in iss_mem.issues]
+        let sig_wal = ["${x.code}|${x.severity}|${x.url ?? ""}" for x in iss_wal.issues]
+        sig_mem.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        sig_wal.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        assert sig_mem == sig_wal
+    }
+}
+
+test "bughunt: in-place --resume site.db -o site.db atomically preserves prior pages without data loss" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let td = std.r#test.TempDir.with_prefix("bf-inplace-resume-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let db_path = std.path.join(td.path(), "site.db")
+
+        let routes1 = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes1 }) } {
+            let cfg1 = CrawlConfig.for_url("https://demo.test/").with_max_pages(3).with_concurrency(1).with_delay_ms(0)
+            cfg1.batch_flush_pages = 2
+            let s1 = run_crawl_to_db(cfg1, db_path)?
+            assert s1.pages_crawled == 3 && s1.truncated
+        }
+
+        // Resume directly into the SAME db_path (e.g. default `-o ./crawl.db` with `--resume ./crawl.db`)
+        let routes2 = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes2 }) } {
+            let cfg2 = CrawlConfig.for_url("").with_resume_from(db_path).with_max_pages(30).with_concurrency(2).with_delay_ms(0)
+            cfg2.batch_flush_pages = 2
+            let s2 = run_crawl_to_db(cfg2, db_path)?
+            assert s2.db_path == db_path
+            assert s2.pages_crawled >= 7 && !s2.truncated && s2.graph_usable
+        }
+    }
+}
+
+test "bughunt: robots max-image-preview:none, SVG/template skip, CLS formatting, UTF-8 llms-txt, proxy @/IPv6, and default ports" {
+    // 1. max-image-preview:none must NOT falsely trigger noindex or nofollow
+    assert !has_noindex_directive(.Some("index, follow, max-image-preview:none"))
+    assert !has_nofollow_directive(.Some("index, follow, max-image-preview:none"))
+    assert has_noindex_directive(.Some("googlebot: noindex"))
+    assert has_noindex_directive(.Some("none"))
+    assert has_nofollow_directive(.Some("index, nofollow"))
+
+    // 2. Inline <svg><title> and <template><h1>/<a href> must NOT pollute SEO extraction
+    let svg_html = "<html><head></head><body><svg><title>Menu Icon</title></svg><template><h1>Hidden Template</h1><a href=\"/ghost\">Ghost</a></template><noscript><img src=\"/pixel.gif\"></noscript><h1>Real Heading</h1><link rel=\"alternate canonical\" href=\"https://ex.test/\"></body></html>"
+    let ex = extract_html(std.bytes.of_str(svg_html).view_of())
+    assert ex.title is .None
+    assert ex.h1s.len() == 1 && ex.h1s[0] == "Real Heading"
+    assert ex.links.is_empty()
+    assert ex.img_count == 0
+    assert ex.canonical == .Some("https://ex.test/")
+
+    // 3. CLS x1000 formatting preserves leading zeros and >= 1.0 values
+    assert format_cls_x1000(50) == "0.050"
+    assert format_cls_x1000(5) == "0.005"
+    assert format_cls_x1000(180) == "0.180"
+    assert format_cls_x1000(1_250) == "1.250"
+
+    // 4. Proxy passwords containing '@' and IPv6 bracketed proxy hosts parse and redact cleanly
+    match parse_proxy_spec("http://alice:p@ss@word@proxy.corp:8080") {
+        .Some(px) => {
+            assert px.host == "proxy.corp" && px.port == 8080u16
+            assert px.auth_header == .Some("Basic ${encode_base64(std.bytes.of_str("alice:p@ss@word").view_of())}")
+        },
+        .None => assert false,
+    }
+    assert redact_url_userinfo("http://alice:p@ss@word@proxy.corp:8080") == "http://***@proxy.corp:8080"
+    match parse_proxy_spec("socks5://[::1]:1080") {
+        .Some(px) => assert px.host == "::1" && px.port == 1080u16,
+        .None => assert false,
+    }
+
+    // 5. Default ports :443 / :80 are stripped by normalize_url and url_origin
+    assert normalize_url("https://example.com:443/path", .Tracking) == .Some("https://example.com/path")
+    assert normalize_url("http://example.com:80/path", .Tracking) == .Some("http://example.com/path")
+    assert url_origin("https://example.com:443/path") == .Some("https://example.com")
+
+    // 6. Non-ASCII UTF-8 leading segment in llms-txt section_label_from_template does NOT panic
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let td = std.r#test.TempDir.with_prefix("bf-utf8-llms-")?
+        defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup failed") }
+        let db_path = std.path.join(td.path(), "utf8.db")
+
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>UTF8 Home</title></head><body><h1>Home</h1><a href=\"/über/team\">Uber</a></body></html>"),
+            stub_html_route("/%C3%BCber/team", 200, "<html><head><title>Uber Team</title></head><body><h1>Team</h1></body></html>"),
+            stub_html_route("/über/team", 200, "<html><head><title>Uber Team</title></head><body><h1>Team</h1></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let _ = run_crawl_to_db(CrawlConfig.for_url("https://utf8.test/").with_max_pages(5).with_concurrency(1).with_delay_ms(0), db_path)?
+        }
+        // Force a literal non-ASCII leading template segment to guarantee section_label_from_template handles it cleanly
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE pages SET url_template = '/über/team' WHERE id = 2;")?
+        }
+        let llms = generate_llms_txt(db_path)?
+        assert llms.contains("## über")
+    }
+}

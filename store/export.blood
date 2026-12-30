@@ -1,0 +1,216 @@
+/// RFC 4180 CSV exporter (backed by first-party `pkg/csv`), JSONL exporter (backed by
+/// `std.json.push_str`), and read-only SQL query runners (`JSON` and `TSV`).
+namespace bleedingfrog
+
+/// Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r` prefixes) in untrusted CSV text cells.
+pub fn neutralize_csv_formula(field: str) -> str {
+    let bytes: [u8] = field
+    if bytes.len == 0 { return "" }
+    let first = bytes[0]
+    if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' {
+        return "'${field}"
+    }
+    let idx: u64 = 0
+    while idx < bytes.len && (bytes[idx] == ' ' || bytes[idx] == '\t') {
+        idx += 1
+    }
+    if idx < bytes.len {
+        let b = bytes[idx]
+        if b == '=' || b == '+' || b == '-' || b == '@' {
+            return "'${field}"
+        }
+    }
+    field.clone()
+}
+
+/// Write a single RFC 4180 CSV field using first-party `pkg/csv`.
+pub fn push_csv_field(mut out: std.bytes.Bytes, field: str) {
+    let bytes: [u8] = field
+    csv.write_field(mut out, bytes, csv.Options.rfc4180())
+}
+
+priv fn push_json_cell(mut out: std.bytes.Bytes, val: bsqlite.OwnedVal) {
+    match val {
+        .Null => out.push_str("null"),
+        .Int(v) => out.push_i64(v),
+        .Real(f) => out.push_str("$f"),
+        .Text(bs) => {
+            let s = std.text.from_utf8_slice(bs.view_of()) ?? ""
+            std.json.push_str(mut out, s)
+        },
+        .Blob(bs) => std.json.push_str(mut out, "<blob:${bs.len()}B>"),
+    }
+}
+
+/// Export a whitelisted table as RFC 4180 CSV with optional `--no-page-text` prose redaction.
+pub fn export_table_csv(db_path: str, table: str, no_page_text: bool) -> str needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let tbl = ExportTable.from_str(table) ?? fail Error.unknown_table(table)
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query(tbl.select_sql())?
+
+    let out = std.bytes.Bytes.new()
+    for c in 0..rs.columns.len() {
+        if c > 0 { out.push_byte(',') }
+        push_csv_field(mut out, rs.columns[c].name)
+    }
+    out.push_byte('\n')
+
+    let csv_opts = csv.Options.rfc4180()
+    for r in 0..rs.rows.len() {
+        let row = rs.rows[r]
+        for c in 0..rs.columns.len() {
+            if c > 0 { out.push_byte(',') }
+            if no_page_text && tbl.is_prose_column(rs.columns[c].name) {
+                continue
+            }
+            if c < row.vals.len() {
+                match row.vals[c] {
+                    .Null => (),
+                    .Int(v) => out.push_i64(v),
+                    .Real(f) => out.push_str("$f"),
+                    .Text(bs) => {
+                        let raw = std.text.from_utf8_slice(bs.view_of()) ?? ""
+                        let safe = neutralize_csv_formula(raw)
+                        let sbytes: [u8] = safe
+                        csv.write_field(mut out, sbytes, csv_opts)
+                    },
+                    .Blob(bs) => push_csv_field(mut out, "<blob:${bs.len()}B>"),
+                }
+            }
+        }
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// Export a whitelisted table as newline-delimited JSON (JSONL) with optional prose redaction.
+pub fn export_table_jsonl(db_path: str, table: str, no_page_text: bool) -> str needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let tbl = ExportTable.from_str(table) ?? fail Error.unknown_table(table)
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query(tbl.select_sql())?
+
+    let out = std.bytes.Bytes.new()
+    for r in 0..rs.rows.len() {
+        out.push_byte('{')
+        let row = rs.rows[r]
+        let first = true
+        for c in 0..rs.columns.len() {
+            if no_page_text && tbl.is_prose_column(rs.columns[c].name) {
+                continue
+            }
+            if !first { out.push_byte(',') }
+            first = false
+            std.json.push_str(mut out, rs.columns[c].name)
+            out.push_byte(':')
+            if c < row.vals.len() {
+                push_json_cell(mut out, row.vals[c])
+            } else {
+                out.push_str("null")
+            }
+        }
+        out.push_str("}\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Execute a bounded read-only SQL query against `db_path` and encode result rows as a JSON array.
+/// Fails with [[Error]] if result rows exceed `max_rows` or output exceeds `max_bytes`.
+pub fn query_db_json_bounded(
+    db_path: str,
+    sql: str,
+    max_rows: u64,
+    max_bytes: u64,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query(sql)?
+
+    let row_cap = if max_rows > 0 && rs.rows.len() > max_rows { max_rows } else { rs.rows.len() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for r in 0..row_cap {
+        if r > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        let row = rs.rows[r]
+        for c in 0..rs.columns.len() {
+            if c > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, rs.columns[c].name)
+            out.push_byte(':')
+            if c < row.vals.len() {
+                push_json_cell(mut out, row.vals[c])
+            } else {
+                out.push_str("null")
+            }
+        }
+        out.push_byte('}')
+        if max_bytes > 0 && out.len() > max_bytes {
+            fail Error.invalid_input("SQL query output exceeded ${max_bytes} byte limit (add a LIMIT clause)")
+        }
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// Execute a read-only SQL query against `db_path` and encode result rows as a JSON array.
+pub fn query_db_json(db_path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query(sql)?
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for r in 0..rs.rows.len() {
+        if r > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        let row = rs.rows[r]
+        for c in 0..rs.columns.len() {
+            if c > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, rs.columns[c].name)
+            out.push_byte(':')
+            if c < row.vals.len() {
+                push_json_cell(mut out, row.vals[c])
+            } else {
+                out.push_str("null")
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// Execute a read-only SQL query against `db_path` and format rows as headered TSV.
+pub fn query_db_tsv(db_path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query(sql)?
+
+    let out = std.bytes.Bytes.new()
+    for c in 0..rs.columns.len() {
+        if c > 0 { out.push_byte('\t') }
+        out.push_str(rs.columns[c].name)
+    }
+    out.push_byte('\n')
+    for r in 0..rs.rows.len() {
+        let row = rs.rows[r]
+        for c in 0..rs.columns.len() {
+            if c > 0 { out.push_byte('\t') }
+            if c < row.vals.len() {
+                match row.vals[c] {
+                    .Null => (),
+                    .Int(v) => out.push_i64(v),
+                    .Real(f) => out.push_str("$f"),
+                    .Text(bs) => {
+                        let s = std.text.from_utf8_slice(bs.view_of()) ?? ""
+                        out.push_str(s.replace("\t", " ").replace("\n", " ").replace("\r", " "))
+                    },
+                    .Blob(bs) => out.push_str("<blob:${bs.len()}B>"),
+                }
+            }
+        }
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,350 @@
+/// Shared link-graph analytics (`pkg/graph`): packed `u32` Compressed Sparse Row (CSR)
+/// PageRank power-iteration kernel, CSR BFS click-depth traversal, Tarjan SCCs, and orphan detection.
+namespace bleedingfrog
+
+/// Flat packed Compressed Sparse Row (CSR) directed graph (4 bytes/edge + 8 bytes/node).
+pub struct CsrGraph {
+    pub node_count: u64
+    pub row_offsets: Vec<u64>
+    pub col_indices: Vec<u32>
+}
+
+/// Build an immutable flat packed `u32` CSR graph in two O(V + E) passes.
+pub fn build_csr_graph(node_count: u64, edges: [(u32, u32)]) -> CsrGraph {
+    let counts: Vec<u64> = Vec.filled<u64>(node_count, 0)
+    for (src, dst) in edges {
+        let su = src.to_u64()
+        let du = dst.to_u64()
+        if su < node_count && du < node_count && su != du {
+            counts[su] = counts[su] + 1
+        }
+    }
+    let row_offsets: Vec<u64> = Vec.filled<u64>(node_count + 1, 0)
+    let running: u64 = 0
+    for i in 0..node_count {
+        row_offsets[i] = running
+        running += counts[i]
+    }
+    row_offsets[node_count] = running
+
+    let col_indices: Vec<u32> = Vec.filled<u32>(running, 0u32)
+    let cursor: Vec<u64> = Vec.filled<u64>(node_count, 0)
+    for i in 0..node_count {
+        cursor[i] = row_offsets[i]
+    }
+    for (src, dst) in edges {
+        let su = src.to_u64()
+        let du = dst.to_u64()
+        if su < node_count && du < node_count && su != du {
+            let pos = cursor[su]
+            col_indices[pos] = dst
+            cursor[su] = pos + 1
+        }
+    }
+
+    CsrGraph {
+        node_count,
+        row_offsets,
+        col_indices,
+    }
+}
+
+/// Single canonical 20-iteration PageRank kernel (damping = 0.85, dangling-mass redistribution)
+/// operating directly over a cache-contiguous packed `u32` CSR graph.
+/// Shared across `graph`, `triage`, `score`, `link-ops`, `llms-txt`, and `enrich`.
+pub fn run_pagerank_csr(graph: CsrGraph) -> Vec<f64> {
+    let n = graph.node_count
+    if n == 0 { return [] }
+    let nf = n.to_f64()
+    let pr: Vec<f64> = Vec.filled<f64>(n, 1.0 / nf)
+    let next_pr: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let base_rank = 0.15 / nf
+
+    for _ in 0..20 {
+        let dangling_sum = 0.0
+        for i in 0..n {
+            next_pr[i] = base_rank
+            if graph.row_offsets[i] == graph.row_offsets[i + 1] {
+                dangling_sum += pr[i]
+            }
+        }
+        let dangling_share = 0.85 * dangling_sum / nf
+        for i in 0..n {
+            next_pr[i] = next_pr[i] + dangling_share
+        }
+        for i in 0..n {
+            let lo = graph.row_offsets[i]
+            let hi = graph.row_offsets[i + 1]
+            if hi > lo {
+                let deg = hi - lo
+                let contrib = 0.85 * pr[i] / deg.to_f64()
+                for e in lo..hi {
+                    let dst = graph.col_indices[e].to_u64()
+                    next_pr[dst] = next_pr[dst] + contrib
+                }
+            }
+        }
+        for i in 0..n {
+            pr[i] = next_pr[i]
+        }
+    }
+    pr
+}
+
+/// Compute exact BFS click depths from `root` over a packed CSR graph (`-1` when unreachable).
+pub fn run_bfs_depths_csr(graph: CsrGraph, root: u32) -> Vec<i64> {
+    let n = graph.node_count
+    let depths: Vec<i64> = Vec.filled<i64>(n, -1)
+    let ru = root.to_u64()
+    if ru >= n { return depths }
+    let queue: Vec<u32> = Vec.with_capacity<u32>(n)
+    depths[ru] = 0
+    queue.push(root)
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head].to_u64()
+        head += 1
+        let next_d = depths[cur] + 1
+        let lo = graph.row_offsets[cur]
+        let hi = graph.row_offsets[cur + 1]
+        for e in lo..hi {
+            let dst = graph.col_indices[e].to_u64()
+            if depths[dst] < 0 {
+                depths[dst] = next_d
+                queue.push(graph.col_indices[e])
+            }
+        }
+    }
+    depths
+}
+
+/// Ranked page entry emitted in [[GraphReport.top_pages]].
+@derive(std.Eq, std.Show, std.Json)
+pub struct GraphRankEntry {
+    pub url: str
+    pub inbound: i64
+    pub outbound: i64
+    pub depth: i64
+    pub pagerank_bp: i64
+}
+
+/// Click-depth histogram bucket.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct DepthBucket {
+    pub depth: i64
+    pub count: i64
+}
+
+/// Complete link-graph analytics summary produced by [[compute_graph_report]].
+@derive(std.Eq, std.Show, std.Json)
+pub struct GraphReport {
+    pub target: str
+    pub pages_crawled: i64
+    pub internal_edges: i64
+    pub external_edges: i64
+    pub graph_usable: bool
+    pub truncated: bool
+    pub reachable_from_seed: i64
+    pub scc_count: i64
+    pub non_trivial_sccs: i64
+    pub orphan_count: i64
+    pub orphans: Vec<str>
+    pub depth_histogram: Vec<DepthBucket>
+    pub top_pages: Vec<GraphRankEntry>
+}
+
+priv fn is_navigational_link_type(lt: str) -> bool {
+    lt == LinkKind.Anchor.as_str() || lt == LinkKind.Image.as_str()
+}
+
+/// Compute PageRank in basis points (`PR * 10000`) keyed by `pages.id` from an open crawl DB
+/// using the packed `u32` CSR kernel.
+priv fn compute_pagerank_by_id(mut db: bsqlite.Database) -> Map<i64, i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs_p = db.query("SELECT id FROM pages ORDER BY id ASC;")?
+    let n = rs_p.rows.len()
+    let out: Map<i64, i64> = Map.new()
+    if n == 0 { return out }
+
+    let ids: Vec<i64> = []
+    let id_to_idx: Map<i64, u32> = Map.new()
+    for i in 0..n {
+        let pid = cell_i64(rs_p.rows[i], 0)
+        ids.push(pid)
+        id_to_idx.insert(pid, i.to_u32())
+    }
+
+    let edge_pairs: Vec<(u32, u32)> = []
+    let rs_e = db.query("SELECT src_id, dst_id, link_type FROM edges WHERE direction = 'internal' AND dst_id IS NOT NULL;")?
+    for r in rs_e.rows {
+        if !is_navigational_link_type(cell_str(r, 2)) { continue }
+        let sid = cell_i64(r, 0)
+        let did = cell_i64(r, 1)
+        if sid == did { continue }
+        if id_to_idx.lookup(sid) is .Some(si) {
+            if id_to_idx.lookup(did) is .Some(di) {
+                edge_pairs.push((si, di))
+            }
+        }
+    }
+
+    let csr = build_csr_graph(n, edge_pairs.view_of())
+    let pr = run_pagerank_csr(csr)
+    for i in 0..n {
+        out.insert(ids[i], (pr[i] * 10_000.0).to_i64())
+    }
+    out
+}
+
+/// Compute PageRank, BFS reachability, Tarjan SCCs, click-depth histogram, and orphan pages via
+/// packed `u32` CSR and `pkg/graph`.
+pub fn compute_graph_report(db_path: str, top_n: u64) -> GraphReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let target = read_meta(mut db, "target")? ?? ""
+    let graph_usable = (read_meta(mut db, "graph_usable")? ?? "0") == "1"
+    let truncated = (read_meta(mut db, "truncated")? ?? "0") == "1"
+
+    let rs_pages = db.query("SELECT id, url, depth, inbound_count, outbound_count FROM pages ORDER BY id ASC;")?
+    let n = rs_pages.rows.len()
+    let ids: Vec<i64> = []
+    let urls: Vec<str> = []
+    let depths: Vec<i64> = []
+    let inbounds: Vec<i64> = []
+    let outbounds: Vec<i64> = []
+    let id_to_idx: Map<i64, u32> = Map.new()
+
+    for i in 0..n {
+        let r = rs_pages.rows[i]
+        let pid = cell_i64(r, 0)
+        ids.push(pid)
+        urls.push(cell_str(r, 1))
+        depths.push(cell_i64(r, 2))
+        inbounds.push(cell_i64(r, 3))
+        outbounds.push(cell_i64(r, 4))
+        id_to_idx.insert(pid, i.to_u32())
+    }
+
+    let g: graph.DiGraph<(), ()> = graph.DiGraph.with_capacity<(), ()>(n, n * 4)
+    let nodes: Vec<graph.NodeId> = []
+    for _ in 0..n {
+        match try g.add_node(()) {
+            .Ok(nid) => nodes.push(nid),
+            .Err(_) => break,
+        }
+    }
+
+    let rs_edges = db.query("SELECT src_id, dst_id, direction, link_type FROM edges;")?
+    let internal_edges: i64 = 0
+    let external_edges: i64 = 0
+    let edge_pairs: Vec<(u32, u32)> = []
+
+    for r in rs_edges.rows {
+        let src_id = cell_i64(r, 0)
+        let dst_id_opt = cell_opt_i64(r, 1)
+        let dir = cell_str(r, 2)
+        let lt = cell_str(r, 3)
+        if dir == LinkDirection.Internal.as_str() {
+            internal_edges += 1
+            if is_navigational_link_type(lt) {
+                if dst_id_opt is .Some(did) {
+                    if did != src_id {
+                        if id_to_idx.lookup(src_id) is .Some(si) {
+                            if id_to_idx.lookup(did) is .Some(di) {
+                                edge_pairs.push((si, di))
+                                let siu = si.to_u64()
+                                let diu = di.to_u64()
+                                if siu < nodes.len() && diu < nodes.len() {
+                                    match try g.add_edge(nodes[siu], nodes[diu], ()) {
+                                        .Ok(_) => (),
+                                        .Err(_) => (),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            external_edges += 1
+        }
+    }
+
+    let seed_idx: u64 = 0
+    for i in 0..n {
+        if urls[i] == target {
+            seed_idx = i
+            break
+        }
+    }
+
+    let csr = build_csr_graph(n, edge_pairs.view_of())
+    let bfs_depths = if n > 0 { run_bfs_depths_csr(csr, seed_idx.to_u32()) } else { [] }
+    let reachable: i64 = 0
+    for d in bfs_depths {
+        if d >= 0 { reachable += 1 }
+    }
+
+    let sccs = g.tarjan_scc()
+    let scc_count = sccs.len().to_i64()
+    let non_trivial_sccs: i64 = 0
+    for ci in 0..sccs.len() {
+        if sccs.component(ci).len > 1 {
+            non_trivial_sccs += 1
+        }
+    }
+
+    let pr = run_pagerank_csr(csr)
+
+    let depth_map: Map<i64, i64> = Map.new()
+    let orphans: Vec<str> = []
+    for i in 0..n {
+        let d = depths[i]
+        depth_map.insert(d, (depth_map.lookup(d) ?? 0) + 1)
+        if graph_usable && i != seed_idx && inbounds[i] == 0 {
+            orphans.push(urls[i].clone())
+        }
+    }
+    let depth_histogram = [
+        DepthBucket { depth: dk, count: depth_map.lookup(dk) ?? 0 }
+        for dk in depth_map.keys_view()
+    ]
+    depth_histogram.sort_by { a, b =>
+        if a.depth < b.depth { .Less } else if a.depth > b.depth { .Greater } else { .Equal }
+    }
+
+    let ranked: Vec<GraphRankEntry> = []
+    for i in 0..n {
+        ranked.push(GraphRankEntry {
+            url: urls[i].clone(),
+            inbound: inbounds[i],
+            outbound: outbounds[i],
+            depth: depths[i],
+            pagerank_bp: (pr[i] * 10_000.0).to_i64(),
+        })
+    }
+    ranked.sort_by { a, b =>
+        if a.pagerank_bp > b.pagerank_bp { .Less }
+        else if a.pagerank_bp < b.pagerank_bp { .Greater }
+        else if a.inbound > b.inbound { .Less }
+        else if a.inbound < b.inbound { .Greater }
+        else { .Equal }
+    }
+    let cap = if top_n > 0 && top_n < ranked.len() { top_n } else { ranked.len() }
+
+    GraphReport {
+        target,
+        pages_crawled: n.to_i64(),
+        internal_edges,
+        external_edges,
+        graph_usable,
+        truncated,
+        reachable_from_seed: reachable,
+        scc_count,
+        non_trivial_sccs,
+        orphan_count: orphans.len().to_i64(),
+        orphans,
+        depth_histogram,
+        top_pages: ranked.slice(0, cap),
+    }
+}

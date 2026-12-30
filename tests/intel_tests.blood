@@ -1,0 +1,247 @@
+/// Deterministic tests for Bleeding Frog's Site Intelligence Engine:
+/// URL template clustering, PageRank-weighted root-cause triage, 5-axis scorecard,
+/// internal link-ops recommender, XML sitemap & llms.txt generators, graph analytics, and Markdown+Mermaid reports.
+namespace bleedingfrog
+
+test "intel: automatic URL template clustering collapses slugs, IDs, dates, and preserves root version" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, """
+            <html><head><title>Template Hub Title</title></head><body><h1>Hub</h1>
+              <a href="/blog/alpha">A</a><a href="/blog/beta">B</a><a href="/blog/gamma">C</a>
+              <a href="/items/101">1</a><a href="/items/202">2</a>
+              <a href="/3/docs/intro.html">I</a><a href="/3/docs/api.html">A</a><a href="/3/docs/cli.html">C</a>
+              <a href="/2026/05/release">R</a>
+            </body></html>
+            """),
+            stub_html_route("/blog/alpha", 200, "<html><head><title>Alpha Blog Post Title</title></head><body><h1>A</h1></body></html>"),
+            stub_html_route("/blog/beta", 200, "<html><head><title>Beta Blog Post Title</title></head><body><h1>B</h1></body></html>"),
+            stub_html_route("/blog/gamma", 200, "<html><head><title>Gamma Blog Post Title</title></head><body><h1>C</h1></body></html>"),
+            stub_html_route("/items/101", 200, "<html><head><title>Item 101 Product Page</title></head><body><h1>101</h1></body></html>"),
+            stub_html_route("/items/202", 200, "<html><head><title>Item 202 Product Page</title></head><body><h1>202</h1></body></html>"),
+            stub_html_route("/3/docs/intro.html", 200, "<html><head><title>Docs Intro Reference</title></head><body><h1>Intro</h1></body></html>"),
+            stub_html_route("/3/docs/api.html", 200, "<html><head><title>Docs API Reference</title></head><body><h1>API</h1></body></html>"),
+            stub_html_route("/3/docs/cli.html", 200, "<html><head><title>Docs CLI Reference</title></head><body><h1>CLI</h1></body></html>"),
+            stub_html_route("/2026/05/release", 200, "<html><head><title>2026 May Release Notes</title></head><body><h1>Release</h1></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig.for_url("https://tpl.test/").with_max_pages(20).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            let saw_root = false
+            let saw_blog = false
+            let saw_item = false
+            let saw_docs = false
+            let saw_date = false
+            for p in snap.pages {
+                if p.url == "https://tpl.test/" && p.url_template == "/" { saw_root = true }
+                if p.url == "https://tpl.test/blog/alpha" && p.url_template == "/blog/{slug}" { saw_blog = true }
+                if p.url == "https://tpl.test/items/101" && p.url_template == "/items/{id}" { saw_item = true }
+                if p.url == "https://tpl.test/3/docs/api.html" && p.url_template == "/3/docs/{page}.html" { saw_docs = true }
+                if p.url == "https://tpl.test/2026/05/release" && p.url_template == "/{date}/{id}/release" { saw_date = true }
+            }
+            assert saw_root && saw_blog && saw_item && saw_docs && saw_date
+        }
+    }
+}
+
+test "intel: root-cause triage collapses dead links and templates with error-first ranking" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Triage Root Page Title</title></head><body><h1>Home</h1><a href=\"/blog/one\">1</a><a href=\"/blog/two\">2</a><a href=\"/blog/three\">3</a><a href=\"/dead\">Dead</a></body></html>"),
+            stub_html_route("/blog/one", 200, "<html><head><title>Blog One Post Title</title></head><body><a href=\"/dead\">Dead</a></body></html>"),
+            stub_html_route("/blog/two", 200, "<html><head><title>Blog Two Post Title</title></head><body><a href=\"/dead\">Dead</a></body></html>"),
+            stub_html_route("/blog/three", 200, "<html><head><title>Blog Three Post Title</title></head><body><a href=\"/dead\">Dead</a></body></html>"),
+            stub_html_route("/dead", 404, "<h1>Not Found</h1>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let td = std.r#test.TempDir.with_prefix("bf-triage-")?
+            defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+            let db_path = std.path.join(td.path(), "triage.db")
+            let config = CrawlConfig.for_url("https://tri.test/").with_max_pages(20).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            save_crawl_snapshot(db_path, true, snap)?
+
+            let tri = compute_triage_report(db_path, 10)?
+            assert tri.raw_issues_total > tri.clusters_total
+            assert tri.noise_reduction_x10 >= 15
+            assert !tri.clusters.is_empty() && tri.clusters[0].severity == Severity.Error.as_str()
+            let found_dead_cluster = false
+            let found_h1_tpl = false
+            for c in tri.clusters {
+                if c.code == "graph.broken_internal_link" && c.scope == "https://tri.test/dead" && c.issue_count == 4 {
+                    found_dead_cluster = true
+                }
+                if c.code == "heading.missing_h1" && c.scope == "/blog/{slug}" && c.issue_count == 3 {
+                    found_h1_tpl = true
+                }
+            }
+            assert found_dead_cluster && found_h1_tpl
+        }
+    }
+}
+
+test "intel: 5-axis scorecard computes overall grade, subscores, latency percentiles, and templates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let td = std.r#test.TempDir.with_prefix("bf-score-")?
+            defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+            let db_path = std.path.join(td.path(), "score.db")
+            let config = CrawlConfig.for_url("https://demo.test/").with_max_pages(20).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            save_crawl_snapshot(db_path, true, snap)?
+
+            let sc = compute_scorecard(db_path)?
+            assert sc.pages_crawled >= 5
+            assert sc.overall_score >= 0 && sc.overall_score <= 100
+            assert sc.crawlability_score >= 0 && sc.crawlability_score <= 100
+            assert sc.architecture_score >= 0 && sc.architecture_score <= 100
+            assert sc.onpage_score >= 0 && sc.onpage_score <= 100
+            assert sc.geo_score >= 0 && sc.geo_score <= 100
+            assert sc.security_perf_score >= 0 && sc.security_perf_score <= 100
+            assert !sc.grade.is_empty()
+            assert sc.latency_p99_ms >= sc.latency_p95_ms && sc.latency_p95_ms >= sc.latency_p50_ms
+            assert !sc.templates.is_empty()
+        }
+    }
+}
+
+test "intel: link-graph report computes PageRank, Tarjan SCC cycles, reachability, and orphans" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let td = std.r#test.TempDir.with_prefix("bf-graph-")?
+            defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+            let db_path = std.path.join(td.path(), "graph.db")
+            let config = CrawlConfig.for_url("https://demo.test/").with_max_pages(50).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            save_crawl_snapshot(db_path, true, snap)?
+
+            let gr = compute_graph_report(db_path, 10)?
+            assert gr.graph_usable && !gr.truncated
+            assert gr.pages_crawled == 8
+            assert gr.non_trivial_sccs >= 1
+            assert gr.orphans.contains("https://demo.test/orphan")
+            assert !gr.top_pages.is_empty() && gr.top_pages[0].pagerank_bp > 0
+        }
+    }
+}
+
+test "intel: internal link-ops recommends linking top-PageRank donor to topically related orphan" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let sm = "<urlset><url><loc>https://ops.test/</loc></url><url><loc>https://ops.test/guides/python-testing</loc></url><url><loc>https://ops.test/guides/python-debugging</loc></url></urlset>"
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 200, "text/plain", "Sitemap: https://ops.test/sitemap.xml\n"),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 200, "application/xml", sm),
+            stub_html_route("/", 200, "<html><head><title>Python Engineering Hub</title></head><body><h1>Home</h1><a href=\"/guides/python-testing\">Testing</a></body></html>"),
+            stub_html_route("/guides/python-testing", 200, "<html><head><title>Python Testing Guide</title></head><body><h1>Testing</h1><a href=\"/\">Home</a></body></html>"),
+            stub_html_route("/guides/python-debugging", 200, "<html><head><title>Python Debugging Guide</title></head><body><h1>Debugging</h1><a href=\"/\">Home</a></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let td = std.r#test.TempDir.with_prefix("bf-linkops-")?
+            defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+            let db_path = std.path.join(td.path(), "ops.db")
+            let config = CrawlConfig.for_url("https://ops.test/").with_max_pages(10).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            save_crawl_snapshot(db_path, true, snap)?
+
+            let lo = compute_link_opportunities(db_path, 10)?
+            assert lo.underlinked_candidates >= 1 && !lo.opportunities.is_empty()
+            let targets_orphan = for op in lo.opportunities {
+                if op.target_url == "https://ops.test/guides/python-debugging" && op.target_inbound == 0 { break true }
+            } else {
+                false
+            }
+            assert targets_orphan
+        }
+    }
+}
+
+test "intel: XML sitemap generator includes indexable 200 pages and excludes 404 and noindex" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Home Page Title</title></head><body><h1>Home</h1><a href=\"/good?a=1&amp;b=2\">Good</a><a href=\"/hidden\">Hidden</a><a href=\"/gone\">Gone</a></body></html>"),
+            stub_html_route("/good", 200, "<html><head><title>Good Indexable Page</title></head><body><h1>Good</h1></body></html>"),
+            stub_html_route("/hidden", 200, "<html><head><title>Noindex Page Title</title><meta name=\"robots\" content=\"noindex\"></head><body><h1>Hidden</h1></body></html>"),
+            stub_html_route("/gone", 404, "<h1>404</h1>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let td = std.r#test.TempDir.with_prefix("bf-smap-")?
+            defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+            let db_path = std.path.join(td.path(), "smap.db")
+            let config = CrawlConfig { seed_url: "https://smap.test/", strip_query: .None, max_pages: 10, delay_ms: 0, concurrency: 2 }
+            let snap = run_crawl(config)?
+            save_crawl_snapshot(db_path, true, snap)?
+
+            let xml_str = generate_sitemap_xml(db_path)?
+            assert xml_str.contains("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
+            assert xml_str.contains("<loc>https://smap.test/</loc>")
+            assert xml_str.contains("a=1&amp;b=2")
+            assert !xml_str.contains("/hidden") && !xml_str.contains("/gone")
+            // Round-trip generated XML back through our streaming pkg/xml parser!
+            let reparsed = parse_sitemap(std.bytes.of_str(xml_str).view_of())
+            assert reparsed.error is .None && reparsed.kind == "urlset" && reparsed.urls.len() == 2
+        }
+    }
+}
+
+test "intel: llms-txt synthesizer emits valid llmstxt.org markdown that round-trips cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Acme Cloud</title><meta name=\"description\" content=\"Cloud platform docs.\"></head><body><h1>Acme</h1><a href=\"/docs/a\">A</a><a href=\"/docs/b\">B</a><a href=\"/docs/c\">C</a></body></html>"),
+            stub_html_route("/docs/a", 200, "<html><head><title>Install Guide</title><meta name=\"description\" content=\"How to install.\"></head><body><h1>Install</h1></body></html>"),
+            stub_html_route("/docs/b", 200, "<html><head><title>CLI Guide</title></head><body><h1>CLI</h1></body></html>"),
+            stub_html_route("/docs/c", 200, "<html><head><title>API Guide</title></head><body><h1>API</h1></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let td = std.r#test.TempDir.with_prefix("bf-genllms-")?
+            defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+            let db_path = std.path.join(td.path(), "genllms.db")
+            let config = CrawlConfig.for_url("https://acme.test/").with_max_pages(10).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            save_crawl_snapshot(db_path, true, snap)?
+
+            let md = generate_llms_txt(db_path)?
+            assert md.starts_with("# Acme Cloud\n")
+            assert md.contains("> Cloud platform docs.")
+            assert md.contains("## Docs")
+            assert md.contains("- [Install Guide](https://acme.test/docs/a): How to install.")
+            let reparsed = parse_llms_txt(md)
+            assert reparsed.links.len() == 4
+        }
+    }
+}
+
+test "intel: executive Markdown + Mermaid report includes scorecard, flowchart, triage, and AI matrix" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let td = std.r#test.TempDir.with_prefix("bf-rep-")?
+            defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+            let db_path = std.path.join(td.path(), "rep.db")
+            let config = CrawlConfig.for_url("https://demo.test/").with_max_pages(20).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            save_crawl_snapshot(db_path, true, snap)?
+
+            let md = generate_markdown_report(db_path, true)?
+            assert md.contains("# Bleeding Frog Site Intelligence Report")
+            assert md.contains("```mermaid\nflowchart LR")
+            assert md.contains("## 4. Ranked Root-Cause Fix Plan (Triage)")
+            assert md.contains("## 5. AI Crawler Access Matrix")
+            assert md.contains("`GPTBot`")
+        }
+    }
+}

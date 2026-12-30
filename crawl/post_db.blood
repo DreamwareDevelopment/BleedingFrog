@@ -1,0 +1,170 @@
+/// Database-backed post-crawl samplers for streaming WAL snapshots:
+/// `--vitals` lab Web Vitals sampling, `--diff-js` SSR-vs-CSR sampling, and `/llms.txt` link probes.
+namespace bleedingfrog
+
+/// Sample top-inbound HTML pages from a streamed DB through [[Browser]] to record [[LabVitalsRecord]].
+pub fn run_vitals_sample_on_db(
+    mut db: bsqlite.Database,
+    config: CrawlConfig,
+    auth_origin: Option<str>,
+) needs { Browser, std.sys.Dns, std.sys.Fs } fails { bsqlite.Error } {
+    if !config.collect_vitals || config.use_js { return }
+    if !Browser.is_available() { return }
+    let limit = if config.vitals_limit > 0 { config.vitals_limit } else { 10 }
+    let rs = db.query_params(
+        "SELECT id, final_url, content_type FROM pages WHERE status >= 200 AND status < 300 ORDER BY inbound_count DESC, id ASC LIMIT ?;",
+        [.Int(limit.to_i64())],
+    )?
+    let collected: Vec<LabVitalsRecord> = []
+    for r in rs.rows {
+        let pid = cell_i64(r, 0)
+        let fu = cell_str(r, 1)
+        let ct = cell_opt_str(r, 2)
+        if !is_html_content_type(ct) { continue }
+        if check_url_network_policy(fu, NetworkPolicy { allow_http: config.allow_http, allow_private_ips: config.allow_private_ips }) is .Some(_) {
+            continue
+        }
+        let br = Browser.render(fu, build_browser_options(config, fu, auth_origin, true, true))
+        if br.ok {
+            if br.vitals is .Some(lv) {
+                collected.push(LabVitalsRecord {
+                    page_id: pid,
+                    fcp_ms: lv.fcp_ms,
+                    lcp_ms: lv.lcp_ms,
+                    ttfb_ms: lv.ttfb_ms,
+                    tbt_ms: lv.tbt_ms,
+                    long_task_count: lv.long_task_count,
+                    layout_ms: lv.layout_ms,
+                    script_ms: lv.script_ms,
+                    render_total_ms: lv.render_total_ms,
+                })
+            }
+        }
+    }
+    if !collected.is_empty() {
+        let _ = db.exec("BEGIN;")?
+        insert_vitals_batch(mut db, collected.view_of())?
+        let _ = db.exec("COMMIT;")?
+    }
+}
+
+/// Sample up to `config.diff_js_limit` HTML pages from a streamed DB to measure SSR-vs-CSR parity.
+pub fn run_js_diff_sample_on_db(
+    mut db: bsqlite.Database,
+    config: CrawlConfig,
+    auth_origin: Option<str>,
+) -> Vec<JsDiffRecord> needs { Browser, std.sys.Dns, std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<JsDiffRecord> = []
+    if config.diff_js_limit == 0 || config.use_js || !Browser.is_available() { return out }
+    let rs = db.query_params(
+        "SELECT id, final_url, content_type, word_count, title, canonical, has_schema FROM pages WHERE status >= 200 AND status < 300 ORDER BY id ASC LIMIT ?;",
+        [.Int(config.diff_js_limit.to_i64())],
+    )?
+    let vitals_collected: Vec<LabVitalsRecord> = []
+    for r in rs.rows {
+        let pid = cell_i64(r, 0)
+        let fu = cell_str(r, 1)
+        let ct = cell_opt_str(r, 2)
+        if !is_html_content_type(ct) { continue }
+        if check_url_network_policy(fu, NetworkPolicy { allow_http: config.allow_http, allow_private_ips: config.allow_private_ips }) is .Some(_) {
+            continue
+        }
+        let wc = cell_i64(r, 3)
+        let title_opt = cell_opt_str(r, 4)
+        let can_opt = cell_opt_str(r, 5)
+        let has_sch = cell_i64(r, 6) == 1
+        let br = Browser.render(fu, build_browser_options(config, fu, auth_origin, true, config.collect_vitals))
+        if br.ok {
+            let csr = extract_html(std.bytes.of_str(br.html).view_of())
+            let rs_l = db.query_params(
+                "SELECT count(*) FROM edges WHERE src_id = ? AND link_type = 'anchor';",
+                [.Int(pid)],
+            )?
+            let ssr_links = if rs_l.rows.is_empty() { 0 } else { cell_i64(rs_l.rows[0], 0) }
+            let csr_links = csr.links.len().to_i64()
+            let title_changed = csr.title != title_opt
+            let csr_can: Option<str> = match csr.canonical {
+                .Some(rc) => resolve_and_normalize(fu, rc, config.strip_query),
+                .None => .None,
+            }
+            let canonical_changed = csr_can != can_opt
+            let schema_added_by_js = !has_sch && !csr.schema_types.is_empty()
+            out.push(JsDiffRecord {
+                page_id: pid,
+                ssr_word_count: wc,
+                csr_word_count: csr.word_count.to_i64(),
+                ssr_links,
+                csr_links,
+                title_changed,
+                canonical_changed,
+                schema_added_by_js,
+            })
+            if br.vitals is .Some(lv) {
+                vitals_collected.push(LabVitalsRecord {
+                    page_id: pid,
+                    fcp_ms: lv.fcp_ms,
+                    lcp_ms: lv.lcp_ms,
+                    ttfb_ms: lv.ttfb_ms,
+                    tbt_ms: lv.tbt_ms,
+                    long_task_count: lv.long_task_count,
+                    layout_ms: lv.layout_ms,
+                    script_ms: lv.script_ms,
+                    render_total_ms: lv.render_total_ms,
+                })
+            }
+        }
+    }
+    if !vitals_collected.is_empty() {
+        let _ = db.exec("BEGIN;")?
+        insert_vitals_batch(mut db, vitals_collected.view_of())?
+        let _ = db.exec("COMMIT;")?
+    }
+    out
+}
+
+/// Verify parsed `/llms.txt` link targets against crawled pages in `db` or bounded `HEAD` probes.
+pub fn verify_llms_links_on_db(
+    mut db: bsqlite.Database,
+    seed_origin: str,
+    parsed_llms: ParsedLlmsTxt,
+    config: CrawlConfig,
+) -> Vec<LlmsLinkRecord> needs { http.Client, std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<LlmsLinkRecord> = []
+    if parsed_llms.links.is_empty() { return out }
+    let auth_origin: Option<str> = .Some(seed_origin.clone())
+    let probe_urls: Vec<str> = []
+    let probe_reqs: Vec<http.ClientRequest> = []
+    let resolved_llms: Vec<(str, str, str, Option<i64>)> = []
+    for lk in parsed_llms.links {
+        if resolve_and_normalize("$seed_origin/", lk.url, config.strip_query) is .Some(nu) {
+            let rs_st = db.query_params("SELECT status FROM pages WHERE url = ? OR final_url = ? LIMIT 1;", [ov_text(nu), ov_text(nu)])?
+            let known: Option<i64> = if rs_st.rows.is_empty() { .None } else { .Some(cell_i64(rs_st.rows[0], 0)) }
+            resolved_llms.push((lk.section.clone(), lk.title.clone(), nu.clone(), known))
+            if known is .None && !probe_urls.contains(nu) && probe_urls.len() < 64 {
+                if !proxy_blocks_direct_egress(config, nu) {
+                    probe_urls.push(nu.clone())
+                    probe_reqs.push(make_head_request(nu, config, auth_origin))
+                }
+            }
+        }
+    }
+    let probed_status: Map<str, i64> = Map.new()
+    if !probe_reqs.is_empty() {
+        let lres = http.Client.execute_all(probe_reqs.view_of(), 8)
+        for idx in 0..probe_urls.len() {
+            let st_code: i64 = match lres[idx] {
+                .Ok(r) => r.status.to_i64(),
+                .Err(_) => 0,
+            }
+            probed_status.insert(probe_urls[idx].clone(), st_code)
+        }
+    }
+    for (sec, ltitle, nu, known) in resolved_llms {
+        let st_code = match known {
+            .Some(s) => s,
+            .None => probed_status.lookup(nu) ?? 0,
+        }
+        out.push(LlmsLinkRecord { section: sec.clone(), title: ltitle.clone(), url: nu.clone(), status: st_code })
+    }
+    out
+}

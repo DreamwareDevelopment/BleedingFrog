@@ -1,0 +1,408 @@
+/// Offline end-to-end crawler tests using `http.Client.Stub` and `Browser.Stub` / `Browser.Unavailable`.
+namespace bleedingfrog
+
+test "crawl: multi-worker spider, nofollow, broken images, custom grep/extract, export, and diff" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-full-")?
+        defer std.r#test.TempDir.close(move tmp) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed")
+        }
+
+        let v1_path = std.path.join(tmp.path(), "v1.db")
+        let v2_path = std.path.join(tmp.path(), "v2.db")
+
+        let routes_v1 = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes_v1 }) } {
+            let config = CrawlConfig {
+                seed_url: "https://demo.test/",
+                out_path: v1_path.clone(),
+                max_pages: 50,
+                delay_ms: 0,
+                concurrency: 4,
+                check_external: true,
+                check_images: true,
+                grep_patterns: ["price=\\$[0-9]+"],
+                grep_missing_patterns: ["must-exist-marker"],
+                extract_rules: [("plan_price", "price=\\$([0-9]+)")],
+            }
+            let snap = run_crawl(config)?
+            assert snap.graph_usable && !snap.truncated
+            assert snap.mode == CrawlMode.Spider.as_str()
+            assert snap.pages_crawled == 8
+
+            for p in snap.pages {
+                assert p.url != "https://demo.test/should-not-follow"
+            }
+
+            assert has_issue_for(snap.issues.view_of(), "redirect.chain", "/old-chain")
+            assert has_issue_for(snap.issues.view_of(), "redirect.loop", "/loop-a")
+            assert has_issue_for(snap.issues.view_of(), "http.4xx", "/missing")
+            assert has_issue_for(snap.issues.view_of(), "graph.broken_internal_link", "https://demo.test/")
+            assert has_issue_for(snap.issues.view_of(), "graph.orphan_page", "/orphan")
+            assert has_issue_for(snap.issues.view_of(), "robots.sitemap_noindex", "/noindex-page")
+            assert has_issue_for(snap.issues.view_of(), "robots.linked_but_blocked", "/private/secret")
+            assert has_issue_for(snap.issues.view_of(), "security.mixed_content", "/about")
+            assert !has_issue_exact(snap.issues.view_of(), "security.missing_hsts", "https://demo.test/")
+            assert has_issue_exact(snap.issues.view_of(), "security.missing_hsts", "https://demo.test/about")
+            assert has_issue_for(snap.issues.view_of(), "media.broken_image", "/about")
+            assert has_issue_for(snap.issues.view_of(), "media.img_missing_dimensions", "/about")
+            assert has_issue_for(snap.issues.view_of(), "graph.broken_external_link", "https://external.test/dead")
+            assert has_issue_for(snap.issues.view_of(), "geo.ai_bot_blocked", "/robots.txt")
+            assert has_issue_for(snap.issues.view_of(), "geo.page_ai_blocked", "https://demo.test/")
+            assert has_issue_for(snap.issues.view_of(), "custom.grep_match", "https://demo.test/")
+            assert has_issue_for(snap.issues.view_of(), "custom.grep_missing", "/about")
+
+            let extracted_99 = false
+            for cm in snap.custom_matches {
+                if cm.rule_name == "plan_price" && cm.value == "99" { extracted_99 = true }
+            }
+            assert extracted_99
+
+            save_crawl_snapshot(v1_path, true, snap)?
+        }
+
+        let routes_v2 = build_full_stub_routes(true)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes_v2 }) } {
+            let config2 = CrawlConfig.for_url("https://demo.test/").with_max_pages(50).with_concurrency(2).with_delay_ms(0)
+            let snap2 = run_crawl(config2)?
+            save_crawl_snapshot(v2_path, true, snap2)?
+        }
+        let diff = diff_snapshots(v1_path, v2_path)?
+        assert diff.has_regressions
+        assert diff.new_errors.contains("https://demo.test/about")
+        assert diff.lost_schema.contains("https://demo.test/")
+        assert diff.new_noindex.contains("https://demo.test/")
+    }
+}
+
+test "crawl: truncation gate suppresses false-positive orphans on unlinked sitemap pages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let sm = "<urlset><url><loc>https://trunc.test/unlinked-so-far</loc></url><url><loc>https://trunc.test/hub</loc></url></urlset>"
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 200, "text/plain", "Sitemap: https://trunc.test/sitemap.xml\n"),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 200, "application/xml", sm),
+            stub_html_route("/", 200, "<html><head><title>Truncated Root Page</title></head><body><h1>Root</h1><a href=\"/hub\">Hub</a></body></html>"),
+            stub_html_route("/unlinked-so-far", 200, "<html><head><title>Unlinked Until Hub Crawled</title></head><body><h1>Wait</h1></body></html>"),
+            stub_html_route("/hub", 200, "<html><head><title>Hub Linking Page</title></head><body><h1>Hub</h1><a href=\"/unlinked-so-far\">Link</a></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig.for_url("https://trunc.test/").with_max_pages(2).with_concurrency(1).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            assert snap.truncated && !snap.graph_usable
+            assert snap.pages_crawled == 2 && snap.pages_queued > 0
+            assert snap.pages[1].inbound_count == 0
+            assert !has_issue_code(snap.issues.view_of(), "graph.orphan_page")
+        }
+    }
+}
+
+test "crawl: list mode crawls only explicit URLs without spidering outgoing links" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_html_route("/a", 200, "<html><head><title>Page A Title Here</title></head><body><h1>A</h1><a href=\"/c\">C</a></body></html>"),
+            stub_html_route("/b", 200, "<html><head><title>Page B Title Here</title></head><body><h1>B</h1></body></html>"),
+            stub_html_route("/c", 200, "<html><head><title>Page C Should Not Spider</title></head><body><h1>C</h1></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig {
+                seed_url: "",
+                list_urls: ["https://list.test/a", "https://list.test/b"],
+                max_pages: 20,
+                delay_ms: 0,
+                concurrency: 2,
+            }
+            let snap = run_crawl(config)?
+            assert snap.mode == CrawlMode.List.as_str() && !snap.graph_usable && snap.pages_crawled == 2
+            for p in snap.pages {
+                assert p.url != "https://list.test/c"
+            }
+        }
+    }
+}
+
+test "crawl: custom headers are forwarded on every request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Staging Protected Page</title></head><body><h1>OK</h1></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig {
+                seed_url: "https://staging.test/",
+                max_pages: 5,
+                delay_ms: 0,
+                concurrency: 1,
+                custom_headers: [("X-Staging-Token", "secret-123")],
+            }
+            let _ = run_crawl(config)?
+            let seen_reqs = http.ClientStubCtrl.requests()
+            assert !seen_reqs.is_empty()
+            let found_hdr = for r in seen_reqs {
+                if r.headers.get("X-Staging-Token") == .Some("secret-123") { break true }
+            } else {
+                false
+            }
+            assert found_hdr
+        }
+    }
+}
+
+test "crawl: seed blocked by robots.txt halts cleanly with blocked_by_robots status" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 200, "text/plain", "User-agent: *\nDisallow: /\n"),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Should Not Fetch</title></head><body></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig.for_url("https://blocked.test/").with_max_pages(5).with_concurrency(1).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            assert snap.status == "blocked_by_robots" && snap.pages_crawled == 0 && !snap.graph_usable
+        }
+    }
+}
+
+test "crawl: concurrent sitemapindex expansion seeds frontier from multiple child sitemaps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let sm_index = """
+        <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+          <sitemap><loc>https://sm.test/sm-a.xml</loc></sitemap>
+          <sitemap><loc>https://sm.test/sm-b.xml</loc></sitemap>
+        </sitemapindex>
+        """
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 200, "text/plain", "Sitemap: https://sm.test/sitemap.xml\n"),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 200, "application/xml", sm_index),
+            stub_text_route("/sm-a.xml", 200, "application/xml", "<urlset><url><loc>https://sm.test/from-a</loc></url></urlset>"),
+            stub_text_route("/sm-b.xml", 200, "application/xml", "<urlset><url><loc>https://sm.test/from-b</loc></url></urlset>"),
+            stub_html_route("/", 200, "<html><head><title>Root Page Title</title></head><body><h1>Root</h1></body></html>"),
+            stub_html_route("/from-a", 200, "<html><head><title>From Sitemap A</title></head><body><h1>A</h1></body></html>"),
+            stub_html_route("/from-b", 200, "<html><head><title>From Sitemap B</title></head><body><h1>B</h1></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig.for_url("https://sm.test/").with_max_pages(10).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            assert snap.sitemaps.len() == 3 && snap.pages_crawled == 3
+        }
+    }
+}
+
+test "crawl: --include and --exclude regexes scope the spider frontier accurately" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Scope Root Title</title></head><body><h1>Root</h1><a href=\"/docs/keep\">Keep</a><a href=\"/docs/draft-1\">Draft</a><a href=\"/blog/skip\">Blog</a></body></html>"),
+            stub_html_route("/docs/keep", 200, "<html><head><title>Docs Keep Page</title></head><body><h1>Keep</h1></body></html>"),
+            stub_html_route("/docs/draft-1", 200, "<html><head><title>Docs Draft Excluded</title></head><body><h1>Draft</h1></body></html>"),
+            stub_html_route("/blog/skip", 200, "<html><head><title>Blog Out Of Include</title></head><body><h1>Blog</h1></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig {
+                seed_url: "https://scope.test/",
+                include_patterns: ["/docs/"],
+                exclude_patterns: ["draft-"],
+                max_pages: 10,
+                delay_ms: 0,
+                concurrency: 2,
+            }
+            let snap = run_crawl(config)?
+            assert snap.pages_crawled == 2
+            let saw_keep = false
+            for p in snap.pages {
+                if p.url == "https://scope.test/docs/keep" { saw_keep = true }
+                assert !p.url.contains("draft-") && !p.url.contains("/blog/")
+            }
+            assert saw_keep
+        }
+    }
+}
+
+test "crawl: --select persists CSS selector hits into custom_matches table" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Product Page Title</title></head><body><h1>Widget</h1><span class=\"price\">$$49</span></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let td = std.r#test.TempDir.with_prefix("bf-sel-")?
+            defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+            let db_path = std.path.join(td.path(), "sel.db")
+            let config = CrawlConfig {
+                seed_url: "https://shop.test/",
+                max_pages: 5,
+                delay_ms: 0,
+                concurrency: 1,
+                selector_rules: [CssSelectorRule { name: "price", raw_selector: "span.price" }],
+            }
+            let snap = run_crawl(config)?
+            save_crawl_snapshot(db_path, true, snap)?
+            let rows = query_db_json(db_path, "SELECT rule_name, kind, value FROM custom_matches WHERE kind = 'select';")?
+            assert rows.contains("\"price\"") && rows.contains("$$49")
+        }
+    }
+}
+
+test "crawl: --resume continues a truncated crawl from frontier_queue to full completion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Resume Root Page</title></head><body><h1>Root</h1><a href=\"/p1\">1</a><a href=\"/p2\">2</a><a href=\"/p3\">3</a></body></html>"),
+            stub_html_route("/p1", 200, "<html><head><title>Resume Page 1</title></head><body><h1>1</h1><a href=\"/p4\">4</a></body></html>"),
+            stub_html_route("/p2", 200, "<html><head><title>Resume Page 2</title></head><body><h1>2</h1></body></html>"),
+            stub_html_route("/p3", 200, "<html><head><title>Resume Page 3</title></head><body><h1>3</h1></body></html>"),
+            stub_html_route("/p4", 200, "<html><head><title>Resume Page 4</title></head><body><h1>4</h1></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let td = std.r#test.TempDir.with_prefix("bf-resume-")?
+            defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+            let pass1_db = std.path.join(td.path(), "pass1.db")
+            let pass2_db = std.path.join(td.path(), "pass2.db")
+
+            let config1 = CrawlConfig.for_url("https://res.test/").with_max_pages(2).with_concurrency(1).with_delay_ms(0)
+            let snap1 = run_crawl(config1)?
+            assert snap1.pages_crawled == 2 && snap1.truncated && !snap1.graph_usable
+            assert !snap1.remaining_frontier.is_empty()
+            save_crawl_snapshot(pass1_db, true, snap1)?
+
+            let config2 = CrawlConfig.for_url("").with_resume_from(pass1_db).with_max_pages(10).with_concurrency(2).with_delay_ms(0)
+            let snap2 = run_crawl(config2)?
+            assert snap2.pages_crawled == 5 && !snap2.truncated && snap2.graph_usable
+            assert snap2.remaining_frontier.is_empty()
+            save_crawl_snapshot(pass2_db, true, snap2)?
+            let cnt_json = query_db_json(pass2_db, "SELECT count(DISTINCT url) AS n FROM pages;")?
+            assert cnt_json.contains("\"n\":5")
+        }
+    }
+}
+
+test "crawl: pkg/schedule retry driver honors max_retries and Retry-After on HTTP 429" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route_headers("/", 429, [("Retry-After", "0")], "<h1>Slow Down</h1>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig {
+                seed_url: "https://rate.test/",
+                max_pages: 5,
+                delay_ms: 0,
+                concurrency: 1,
+                max_retries: 2,
+            }
+            let snap = run_crawl(config)?
+            assert snap.pages.len() == 1 && snap.pages[0].status == 429
+            let root_hits: u64 = 0
+            for r in http.ClientStubCtrl.requests() {
+                if r.url == "https://rate.test/" { root_hits += 1 }
+            }
+            assert root_hits == 3
+        }
+    }
+}
+
+test "crawl: --js renders pages through pluggable Browser.Stub effect layer offline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+        ]
+        let rendered = "<html><head><title>Hydrated SPA App Title</title></head><body><h1>Rendered By JS</h1><p>${make_filler_body("spa")}</p></body></html>"
+        provide {
+            http.Client.Stub(http.ClientStubConfig { routes: move routes }),
+            Browser.Stub([("https://spa.test/", rendered)]),
+        } {
+            let config = CrawlConfig {
+                seed_url: "https://spa.test/",
+                max_pages: 5,
+                delay_ms: 0,
+                concurrency: 1,
+                use_js: true,
+            }
+            let snap = run_crawl(config)?
+            assert snap.pages_crawled == 1
+            assert snap.pages[0].transport == Transport.BloodBrowser.as_str()
+            assert snap.pages[0].h1_count == 1
+            assert snap.pages[0].word_count >= 150
+        }
+    }
+}
+
+test "crawl: --diff-js detects JS-only copy and JSON-LD schema via Browser.Stub offline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ssr_html = "<html><head><title>Thin SSR Shell Page</title></head><body><div id=\"root\">Loading...</div></body></html>"
+        let csr_html = """
+        <html><head>
+          <title>Hydrated Full Page Title</title>
+          <script type="application/ld+json">{"@type":"Organization","name":"SPA Co","url":"https://csr.test/"}</script>
+        </head><body><h1>Full Client Copy</h1><p>${make_filler_body("hydrated")}</p></body></html>
+        """
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, ssr_html),
+        ]
+        provide {
+            http.Client.Stub(http.ClientStubConfig { routes: move routes }),
+            Browser.Stub([("https://csr.test/", csr_html)]),
+        } {
+            let config = CrawlConfig {
+                seed_url: "https://csr.test/",
+                max_pages: 5,
+                delay_ms: 0,
+                concurrency: 1,
+                diff_js_limit: 2,
+            }
+            let snap = run_crawl(config)?
+            assert snap.js_diffs.len() == 1
+            assert snap.js_diffs[0].schema_added_by_js
+            assert snap.js_diffs[0].title_changed
+            assert snap.js_diffs[0].csr_word_count > snap.js_diffs[0].ssr_word_count
+            assert has_issue_exact(snap.issues.view_of(), "geo.js_only_content", "https://csr.test/")
+        }
+    }
+}
+
+test "crawl: --browser-fallback recovers from TLS 1.2 handshake failure via Browser.Stub" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_tls_error_route("/"),
+        ]
+        let fallback_html = "<html><head><title>Legacy TLS 1.2 Host Recovered</title></head><body><h1>Recovered</h1></body></html>"
+        provide {
+            http.Client.Stub(http.ClientStubConfig { routes: move routes }),
+            Browser.Stub([("https://legacy.test/", fallback_html)]),
+        } {
+            let config = CrawlConfig {
+                seed_url: "https://legacy.test/",
+                max_pages: 5,
+                delay_ms: 0,
+                concurrency: 1,
+                browser_fallback: true,
+            }
+            let snap = run_crawl(config)?
+            assert snap.pages_crawled == 1
+            assert snap.pages[0].status == 200
+            assert snap.pages[0].transport == Transport.BloodBrowser.as_str()
+            assert !has_issue_code(snap.issues.view_of(), "http.tls12_only")
+        }
+    }
+}

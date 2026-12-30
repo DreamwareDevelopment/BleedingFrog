@@ -1,0 +1,164 @@
+/// Property-based tests (`pkg/verify` with shrinking) and `@budget(max_heap_allocs: 0)`
+/// allocation proofs over core Bleeding Frog invariants.
+namespace bleedingfrog
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_hamming_and_score(a: u64, b: u64, score: i64) -> (u64, i64) {
+    (hamming_distance_u64(a, b), clamp_score(score))
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_severity_math(sev: Severity) -> i64 {
+    sev.triage_cap() - sev.triage_base()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_url_fingerprint(url: str) -> UrlFingerprint {
+    fingerprint_url_128(url)
+}
+
+test "budget: hot numeric, domain enum, and 128-bit URL fingerprint primitives perform zero heap allocations" {
+    let (d, s) = zero_alloc_hamming_and_score(0xdeadbeef_cafebabeu64, 0xdeadbeef_0000babeu64, 142)
+    assert d == 11 && s == 100
+    assert zero_alloc_severity_math(.Error) == 40
+    assert zero_alloc_severity_math(.Warn) == 43
+    assert zero_alloc_severity_math(.Info) == 34
+    let fp1 = zero_alloc_url_fingerprint("https://docs.python.org/3/library/asyncio.html")
+    let fp2 = zero_alloc_url_fingerprint("https://docs.python.org/3/library/asyncio.html")
+    let fp3 = zero_alloc_url_fingerprint("https://docs.python.org/3/library/os.html")
+    assert fp1 == fp2 && fp1 != fp3
+}
+
+test "property: hamming_distance_u64 satisfies metric space axioms (identity, symmetry, triangle, range)" {
+    verify.property(verify.TrialOptions { seed: 20261, trials: 250, name: "hamming_metric" }) { mut t =>
+        let a = t.draw<u64>()
+        let b = t.draw<u64>()
+        let c = t.draw<u64>()
+        let dab = hamming_distance_u64(a, b)
+        let dba = hamming_distance_u64(b, a)
+        let dac = hamming_distance_u64(a, c)
+        let dbc = hamming_distance_u64(b, c)
+        hamming_distance_u64(a, a) == 0 &&
+            dab == dba &&
+            dab <= 64 &&
+            dac <= dab + dbc
+    }
+}
+
+test "property: simhash u64 <-> SQLite i64 bit-preserving round-trip is a bijection" {
+    verify.property(verify.TrialOptions { seed: 20262, trials: 250, name: "simhash_bijection" }) { mut t =>
+        let h = t.draw<u64>()
+        i64_to_simhash(simhash_to_i64(h)) == h
+    }
+}
+
+test "property: URL normalization is idempotent across arbitrary paths and tracking query params" {
+    verify.property(verify.TrialOptions { seed: 20263, trials: 200, name: "url_norm_idempotent" }) { mut t =>
+        let seg_pool: Vec<str> = ["docs", "blog", "api", "v2", "index.html", "guide-1", "items"]
+        let s1 = seg_pool[t.pick(seg_pool.len())]
+        let s2 = seg_pool[t.pick(seg_pool.len())]
+        let has_utm = t.bool()
+        let has_id = t.bool()
+        let q = if has_utm && has_id {
+            "?utm_source=x&id=${t.pick(999)}&fbclid=abc#frag"
+        } else if has_utm {
+            "?utm_medium=social#top"
+        } else if has_id {
+            "?id=${t.pick(999)}"
+        } else {
+            ""
+        }
+        let raw = "HTTPS://Example.COM:443/$s1/$s2$q"
+        match normalize_url(raw, .Tracking) {
+            .Some(once) => normalize_url(once, .Tracking) == .Some(once),
+            .None => false,
+        }
+    }
+}
+
+test "property: clamp_score always stays in 0..=100 and score_to_grade is valid" {
+    verify.property(verify.TrialOptions { seed: 20264, trials: 250, name: "score_bounds" }) { mut t =>
+        let raw = t.int_span(-500, 500)
+        let clamped = clamp_score(raw)
+        let g = score_to_grade(clamped)
+        clamped >= 0 && clamped <= 100 && !g.is_empty() && g.len() <= 2
+    }
+}
+
+test "property: RFC 4180 CSV field encoding round-trips losslessly through pkg/csv" {
+    verify.property(verify.TrialOptions { seed: 20265, trials: 200, name: "csv_field_roundtrip" }) { mut t =>
+        let chars: Vec<str> = ["a", "B", "0", ",", "\"", " ", "-", "/", ":", "\n"]
+        let n = t.pick(24)
+        let buf = std.bytes.Bytes.new()
+        for _ in 0..n {
+            buf.push_str(chars[t.pick(chars.len())])
+        }
+        let orig = buf.to_str() ?? ""
+        let encoded = std.bytes.Bytes.new()
+        encoded.push_str("k,")
+        push_csv_field(mut encoded, orig)
+        encoded.push_byte('\n')
+
+        let rec = csv.OwnedRecord.new()
+        let parsed = try csv.parse_record(encoded.view_of(), 0, csv.Options.rfc4180(), 1, mut rec)
+        match parsed {
+            .Ok(.Some(_)) => {
+                if rec.len() != 2 { return false }
+                let decoded = std.text.from_utf8_slice(rec.field(1)) ?? "__bad__"
+                decoded == orig
+            },
+            _ => false,
+        }
+    }
+}
+
+test "property: RFC 4648 base64 output length, padding, and alphabet hold for arbitrary byte streams" {
+    verify.property(verify.TrialOptions { seed: 20266, trials: 200, name: "base64_invariants" }) { mut t =>
+        let n = t.pick(48)
+        let raw: Vec<u8> = []
+        for _ in 0..n {
+            raw.push(t.pick(256).to_u8())
+        }
+        let encoded = encode_base64(raw.view_of())
+        let expected_len = if n == 0 { 0 } else { ((n + 2) / 3) * 4 }
+        if encoded.len() != expected_len { return false }
+        let eb: [u8] = encoded
+        let rem = n % 3
+        let want_pad: u64 = if rem == 1 { 2 } else if rem == 2 { 1 } else { 0 }
+        let pad_seen: u64 = 0
+        for i in 0..eb.len {
+            let b = eb[i]
+            let is_valid = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') ||
+                (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '='
+            if !is_valid { return false }
+            if b == '=' {
+                if i < eb.len - want_pad { return false }
+                pad_seen += 1
+            }
+        }
+        pad_seen == want_pad && encode_base64(raw.view_of()) == encoded
+    }
+}
+
+test "property: packed u32 CSR PageRank conserves total probability mass across random directed graphs" {
+    verify.property(verify.TrialOptions { seed: 20267, trials: 120, name: "csr_pagerank_mass" }) { mut t =>
+        let n = t.pick(18) + 2
+        let edge_count = t.pick(40)
+        let edges: Vec<(u32, u32)> = []
+        for _ in 0..edge_count {
+            let u = t.pick(n).to_u32()
+            let v = t.pick(n).to_u32()
+            edges.push((u, v))
+        }
+        let csr = build_csr_graph(n, edges.view_of())
+        if csr.row_offsets.len() != n + 1 { return false }
+        let pr = run_pagerank_csr(csr)
+        if pr.len() != n { return false }
+        let sum = 0.0
+        for v in pr {
+            if v <= 0.0 { return false }
+            sum += v
+        }
+        sum > 0.99 && sum < 1.01
+    }
+}

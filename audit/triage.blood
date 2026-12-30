@@ -1,0 +1,210 @@
+/// Root-Cause Triage Engine: collapses raw findings into PageRank x blast-radius ranked fix clusters.
+namespace bleedingfrog
+
+/// Ranked engineering fix cluster emitted by [[compute_triage_report]].
+@derive(std.Eq, std.Show, std.Json)
+pub struct TriageCluster {
+    pub rank: i64
+    pub impact_score: i64
+    pub severity: str
+    pub code: str
+    pub scope: str
+    pub issue_count: i64
+    pub affected_pages: i64
+    pub pagerank_share_bp: i64
+    pub gsc_clicks: i64 = 0
+    pub ref_domains: i64 = 0
+    pub recommendation: str
+    pub sample_urls: Vec<str>
+}
+
+/// Complete root-cause triage report summarizing signal-to-noise compression and top clusters.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TriageReport {
+    pub target: str
+    pub pages_crawled: i64
+    pub raw_issues_total: i64
+    pub clusters_total: i64
+    pub noise_reduction_x10: i64
+    pub clusters: Vec<TriageCluster>
+}
+
+priv struct TriageAccum {
+    code: str
+    severity: Severity
+    scope: str
+    issue_count: i64
+    page_ids: Set<i64>
+    pr_sum: i64
+    sample_urls: Vec<str>
+}
+
+priv fn extract_json_string_field(json_str: str, key: str) -> Option<str> {
+    let val = std.json.decode<std.json.Value>(json_str) catch { std.json.Bad { .. } => return .None }
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Str { value: s } {
+                        return .Some(s.clone())
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Collapse raw audit issues in `db_path` into ranked root-cause fix clusters weighted by
+/// severity tier, PageRank share, and site blast radius.
+pub fn compute_triage_report(db_path: str, top_n: u64) -> TriageReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let target = read_meta(mut db, "target")? ?? ""
+    let pages_str = read_meta(mut db, "pages_crawled")? ?? "0"
+    let pages_crawled = std.num.parse_i64(pages_str) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+
+    let pr_by_id = compute_pagerank_by_id(mut db)?
+
+    let clicks_by_id: Map<i64, i64> = Map.new()
+    let refdom_by_id: Map<i64, i64> = Map.new()
+    if (try db.query("SELECT page_id, gsc_clicks, ahrefs_ref_domains FROM page_enrichments;")) is .Ok(rs_en) {
+        for r in rs_en.rows {
+            let pid = cell_i64(r, 0)
+            if cell_opt_i64(r, 1) is .Some(c) { clicks_by_id.insert(pid, c) }
+            if cell_opt_i64(r, 2) is .Some(rd) { refdom_by_id.insert(pid, rd) }
+        }
+    }
+
+    let tpl_by_id: Map<i64, str> = Map.new()
+    let rs_p = db.query("SELECT id, url_template FROM pages;")?
+    for r in rs_p.rows {
+        tpl_by_id.insert(cell_i64(r, 0), cell_str(r, 1))
+    }
+
+    let rs_i = db.query("SELECT code, severity, page_id, url, detail_json FROM issues ORDER BY id ASC;")?
+    let raw_total = rs_i.rows.len().to_i64()
+    let accums: Map<str, TriageAccum> = Map.new()
+
+    for r in rs_i.rows {
+        let code = cell_str(r, 0)
+        let sev = Severity.from_str(cell_str(r, 1)) ?? .Info
+        let pid_opt = cell_opt_i64(r, 2)
+        let url_opt = cell_opt_str(r, 3)
+        let detail = cell_str(r, 4)
+
+        let scope = if code == "graph.broken_internal_link" {
+            extract_json_string_field(detail, "target") ?? (url_opt.clone() ?? "unknown")
+        } else if code == "geo.llms_txt_broken_link" {
+            url_opt.clone() ?? "llms.txt"
+        } else {
+            match pid_opt {
+                .Some(pid) => tpl_by_id.lookup(pid) ?? "/",
+                .None => "site",
+            }
+        }
+
+        let gkey = "${code}|${scope}"
+        let acc = match accums.lookup(gkey) {
+            .Some(existing) => existing,
+            .None => TriageAccum {
+                code: code.clone(),
+                severity: sev,
+                scope: scope.clone(),
+                issue_count: 0,
+                page_ids: Set.new(),
+                pr_sum: 0,
+                sample_urls: [],
+            },
+        }
+        acc.issue_count += 1
+        if pid_opt is .Some(pid) {
+            if !acc.page_ids.contains(pid) {
+                acc.page_ids.insert(pid)
+                acc.pr_sum += pr_by_id.lookup(pid) ?? 0
+            }
+        }
+        if url_opt is .Some(u) {
+            if acc.sample_urls.len() < 3 && !acc.sample_urls.contains(u) {
+                acc.sample_urls.push(u)
+            }
+        }
+        accums.insert(gkey, acc)
+    }
+
+    let clusters: Vec<TriageCluster> = []
+    let denom_pages = if pages_crawled > 0 { pages_crawled } else { 1 }
+
+    for k in accums.keys_view() {
+        if accums.lookup(k) is .Some(acc) {
+            let pr_sum = acc.pr_sum
+            let affected = if acc.page_ids.is_empty() { acc.issue_count } else { acc.page_ids.len().to_i64() }
+            let sev_base = acc.severity.triage_base()
+            let sev_cap = acc.severity.triage_cap()
+            let blast_pct = (affected * 100) / denom_pages
+            let blast_bonus = if blast_pct >= 50 { 20 } else { (blast_pct * 20) / 50 }
+            let pr_capped = if pr_sum > 5_000 { 5_000 } else { pr_sum }
+            let pr_bonus = (pr_capped * 15) / 5_000
+            let volume_bonus = if acc.issue_count >= 100 { 5 } else if acc.issue_count >= 20 { 4 } else if acc.issue_count >= 5 { 2 } else { 0 }
+
+            let total_clicks: i64 = 0
+            let total_refdom: i64 = 0
+            for pid in acc.page_ids.items_view() {
+                total_clicks += clicks_by_id.lookup(pid) ?? 0
+                total_refdom += refdom_by_id.lookup(pid) ?? 0
+            }
+            let traffic_bonus: i64 = if total_clicks >= 1_000 { 10 } else if total_clicks >= 100 { 6 } else if total_clicks > 0 { 3 } else { 0 }
+            let authority_bonus: i64 = if total_refdom >= 50 { 5 } else if total_refdom >= 10 { 3 } else if total_refdom > 0 { 1 } else { 0 }
+
+            let raw_score = sev_base + blast_bonus + pr_bonus + volume_bonus + traffic_bonus + authority_bonus
+            let impact_score = if raw_score > sev_cap { sev_cap } else if raw_score < 1 { 1 } else { raw_score }
+
+            clusters.push(TriageCluster {
+                rank: 0,
+                impact_score,
+                severity: acc.severity.as_str(),
+                code: acc.code.clone(),
+                scope: acc.scope.clone(),
+                issue_count: acc.issue_count,
+                affected_pages: affected,
+                pagerank_share_bp: pr_sum,
+                gsc_clicks: total_clicks,
+                ref_domains: total_refdom,
+                recommendation: issue_recommendation(acc.code, acc.scope, acc.issue_count),
+                sample_urls: acc.sample_urls,
+            })
+        }
+    }
+
+    clusters.sort_by { a, b =>
+        if a.impact_score > b.impact_score { .Less }
+        else if a.impact_score < b.impact_score { .Greater }
+        else if a.issue_count > b.issue_count { .Less }
+        else if a.issue_count < b.issue_count { .Greater }
+        else if a.code < b.code { .Less }
+        else if a.code > b.code { .Greater }
+        else { .Equal }
+    }
+
+    let clusters_total = clusters.len().to_i64()
+    let cap = if top_n > 0 && top_n < clusters.len() { top_n } else { clusters.len() }
+    let trimmed = clusters.slice(0, cap)
+    for i in 0..trimmed.len() {
+        trimmed[i].rank = (i + 1).to_i64()
+    }
+    let reduction_x10 = if clusters_total > 0 { (raw_total * 10) / clusters_total } else { 10 }
+
+    TriageReport {
+        target,
+        pages_crawled,
+        raw_issues_total: raw_total,
+        clusters_total,
+        noise_reduction_x10: reduction_x10,
+        clusters: trimmed,
+    }
+}

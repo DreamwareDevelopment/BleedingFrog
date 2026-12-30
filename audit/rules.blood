@@ -1,0 +1,797 @@
+/// Single canonical 55-rule crawl SEO + GEO + Security + Performance + Hreflang + Social + Custom
+/// audit engine (plus 3 CrUX CWV enrichment rules in `audit/enrich.blood` = 58 total) and O(N) 4-band
+/// LSH 64-bit SimHash near-duplicate detector.
+///
+/// Shared verbatim by both in-memory [[finalize_snapshot]] and streaming WAL [[finalize_streamed_db]]
+/// to guarantee exact parity with zero threshold or payload drift.
+namespace bleedingfrog
+
+/// Shared threshold and graph flags for per-page audit rule evaluation.
+@derive(Copy, std.Eq, std.Show)
+pub struct PageRuleMeta {
+    pub graph_usable: bool
+    pub slow_page_ms: i64
+    pub large_html_bytes: i64
+    pub seed_idx: u64
+}
+
+/// Compact cross-page lookup table shared by canonical, trailing-slash, hreflang, and site rules.
+pub struct CompactPageLookup {
+    pub ids: Vec<i64>
+    pub urls: Vec<str>
+    pub final_urls: Vec<str>
+    pub statuses: Vec<i64>
+    pub canonical_mismatches: Vec<bool>
+    pub canonicals: Vec<Option<str>>
+    pub url_to_idx: Map<UrlFingerprint, u32>
+    pub id_to_idx: Map<i64, u32>
+}
+
+priv fn make_issue(code: str, severity: Severity, page_id: Option<i64>, url: Option<str>, detail_json: str) -> IssueRecord {
+    IssueRecord {
+        code: code.clone(),
+        severity: severity.as_str(),
+        page_id,
+        url: url.clone(),
+        detail_json: detail_json.clone(),
+    }
+}
+
+priv fn toggle_trailing_slash(url: str) -> Option<str> {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return .None }
+    if u.path == "/" || u.path.is_empty() || u.query is .Some(_) {
+        return .None
+    }
+    if u.path.ends_with("/") {
+        .Some(url[0..(url.len() - 1)].clone())
+    } else {
+        .Some("${url}/")
+    }
+}
+
+/// Insert one page's 4-band LSH SimHash signatures into `sim_bands` when eligible (`indexable`, `>= 150` words).
+pub fn index_page_for_simhash(
+    p: PageRecord,
+    mut sim_ids: Vec<i64>,
+    mut sim_urls: Vec<str>,
+    mut sim_exact: Vec<i64>,
+    mut sim_hashes: Vec<u64>,
+    mut sim_bands: Map<u64, Vec<u64>>,
+) {
+    if p.status < 200 || p.status >= 300 || !is_html_content_type(p.content_type) { return }
+    if !p.indexable || p.word_count < 150 || p.simhash64 == 0 { return }
+    let sidx = sim_ids.len()
+    let h = i64_to_simhash(p.simhash64)
+    sim_ids.push(p.id)
+    sim_urls.push(p.url.clone())
+    sim_exact.push(p.exact_text_hash)
+    sim_hashes.push(h)
+    for band in 0u64..4u64 {
+        let chunk = (h >> (band * 16u64)) & 0xffffu64
+        let bkey = (band << 16u64) | chunk
+        let bucket = sim_bands.lookup(bkey) ?? []
+        if bucket.len() < 64 {
+            bucket.push(sidx)
+            sim_bands.insert(bkey, bucket)
+        }
+    }
+}
+
+/// Canonical per-page audit rule evaluator shared by [[finalize_snapshot]] and [[finalize_streamed_db]].
+pub fn evaluate_page_rules(
+    p: PageRecord,
+    pidx: u64,
+    reachable: bool,
+    hops: i64,
+    meta: PageRuleMeta,
+    lookup: CompactPageLookup,
+    mut trailing_slash_seen: Set<UrlFingerprint>,
+    mut issues: Vec<IssueRecord>,
+) {
+    if hops >= 2 {
+        issues.push(make_issue(
+            "redirect.chain",
+            .Warn,
+            .Some(p.id),
+            .Some(p.url.clone()),
+            "{\"hops\":$hops,\"final_url\":${std.json.encode(p.final_url)}}",
+        ))
+    }
+    if p.fetch_error is .Some(fe) {
+        if fe == "redirect_loop" {
+            issues.push(make_issue("redirect.loop", .Error, .Some(p.id), .Some(p.url.clone()), "{}"))
+        } else if fe.starts_with("tls:") {
+            issues.push(make_issue("http.tls12_only", .Warn, .Some(p.id), .Some(p.url.clone()), "{\"error\":${std.json.encode(fe)}}"))
+        } else {
+            issues.push(make_issue("http.fetch_error", .Error, .Some(p.id), .Some(p.url.clone()), "{\"error\":${std.json.encode(fe)}}"))
+        }
+        return
+    }
+
+    if p.status >= 500 {
+        issues.push(make_issue("http.5xx", .Error, .Some(p.id), .Some(p.url.clone()), "{\"status\":${p.status}}"))
+        if hops >= 1 {
+            issues.push(make_issue("redirect.to_error", .Error, .Some(p.id), .Some(p.url.clone()), "{\"status\":${p.status}}"))
+        }
+        return
+    }
+    if p.status >= 400 {
+        issues.push(make_issue("http.4xx", .Error, .Some(p.id), .Some(p.url.clone()), "{\"status\":${p.status}}"))
+        if hops >= 1 {
+            issues.push(make_issue("redirect.to_error", .Error, .Some(p.id), .Some(p.url.clone()), "{\"status\":${p.status}}"))
+        }
+        return
+    }
+    if p.status < 200 || p.status >= 300 {
+        return
+    }
+
+    if toggle_trailing_slash(p.final_url) is .Some(twin) {
+        if lookup.url_to_idx.lookup(fingerprint_url_128(twin)) is .Some(tidx_u32) {
+            let tidx = tidx_u32.to_u64()
+            if lookup.statuses[tidx] >= 200 && lookup.statuses[tidx] < 300 && lookup.final_urls[tidx] == twin {
+                let pair_key = if p.final_url < twin { "${p.final_url}|$twin" } else { "$twin|${p.final_url}" }
+                let pfp = fingerprint_url_128(pair_key)
+                if !trailing_slash_seen.contains(pfp) {
+                    trailing_slash_seen.insert(pfp)
+                    issues.push(make_issue(
+                        "url.trailing_slash_dup",
+                        .Warn,
+                        .Some(p.id),
+                        .Some(p.final_url.clone()),
+                        "{\"twin\":${std.json.encode(twin)}}",
+                    ))
+                }
+            }
+        }
+    }
+
+    if p.in_sitemap && (has_noindex_directive(p.meta_robots) || has_noindex_directive(p.x_robots_tag)) {
+        issues.push(make_issue("robots.sitemap_noindex", .Error, .Some(p.id), .Some(p.url.clone()), "{}"))
+    }
+
+    match p.canonical {
+        .None => {
+            if is_html_content_type(p.content_type) {
+                issues.push(make_issue("canonical.missing", .Info, .Some(p.id), .Some(p.url.clone()), "{}"))
+            }
+        },
+        .Some(can) => {
+            if p.canonical_mismatch {
+                issues.push(make_issue(
+                    "canonical.mismatch",
+                    .Warn,
+                    .Some(p.id),
+                    .Some(p.url.clone()),
+                    "{\"canonical\":${std.json.encode(can)}}",
+                ))
+            }
+            if lookup.url_to_idx.lookup(fingerprint_url_128(can)) is .Some(cidx_u32) {
+                let cidx = cidx_u32.to_u64()
+                let cst = lookup.statuses[cidx]
+                if cst < 200 || cst >= 300 {
+                    issues.push(make_issue(
+                        "canonical.non_200",
+                        .Error,
+                        .Some(p.id),
+                        .Some(p.url.clone()),
+                        "{\"canonical\":${std.json.encode(can)},\"canonical_status\":$cst}",
+                    ))
+                } else if p.canonical_mismatch && lookup.canonical_mismatches[cidx] {
+                    if lookup.canonicals[cidx] is .Some(c2) {
+                        issues.push(make_issue(
+                            "canonical.chain",
+                            .Warn,
+                            .Some(p.id),
+                            .Some(p.url.clone()),
+                            "{\"hop1\":${std.json.encode(can)},\"hop2\":${std.json.encode(c2)}}",
+                        ))
+                    }
+                }
+            }
+        },
+    }
+
+    if p.transport == Transport.Http.as_str() {
+        if p.final_url.starts_with("https://") && p.hsts is .None {
+            issues.push(make_issue("security.missing_hsts", .Info, .Some(p.id), .Some(p.url.clone()), "{}"))
+        }
+        let xcto_ok = match p.xcto {
+            .Some(v) => ascii_lower(v).contains("nosniff"),
+            .None => false,
+        }
+        if !xcto_ok {
+            issues.push(make_issue("security.missing_xcto", .Info, .Some(p.id), .Some(p.url.clone()), "{}"))
+        }
+        if p.csp is .None && is_html_content_type(p.content_type) {
+            issues.push(make_issue("security.missing_csp", .Info, .Some(p.id), .Some(p.url.clone()), "{}"))
+        }
+    }
+    if p.mixed_content_count > 0 {
+        issues.push(make_issue(
+            "security.mixed_content",
+            .Warn,
+            .Some(p.id),
+            .Some(p.url.clone()),
+            "{\"http_assets\":${p.mixed_content_count}}",
+        ))
+    }
+
+    if p.indexable && !p.ai_blocked_bots.is_empty() {
+        issues.push(make_issue(
+            "geo.page_ai_blocked",
+            .Warn,
+            .Some(p.id),
+            .Some(p.url.clone()),
+            "{\"blocked_bots\":${std.json.encode(p.ai_blocked_bots)}}",
+        ))
+    }
+
+    if p.depth > 4 && reachable {
+        issues.push(make_issue("graph.deep_page", .Info, .Some(p.id), .Some(p.url.clone()), "{\"depth\":${p.depth}}"))
+    }
+    if meta.graph_usable && pidx != meta.seed_idx && p.inbound_count == 0 {
+        issues.push(make_issue(
+            "graph.orphan_page",
+            .Warn,
+            .Some(p.id),
+            .Some(p.url.clone()),
+            "{\"in_sitemap\":${if p.in_sitemap { "true" } else { "false" }}}",
+        ))
+    }
+
+    if !is_html_content_type(p.content_type) {
+        return
+    }
+
+    match p.title {
+        .None => {
+            issues.push(make_issue("meta.missing_title", .Error, .Some(p.id), .Some(p.url.clone()), "{}"))
+        },
+        .Some(t) => {
+            let tlen = t.len()
+            if tlen < 15 || tlen > 65 {
+                issues.push(make_issue("meta.title_length", .Info, .Some(p.id), .Some(p.url.clone()), "{\"length\":$tlen}"))
+            }
+        },
+    }
+
+    if p.description is .None {
+        issues.push(make_issue("meta.missing_description", .Info, .Some(p.id), .Some(p.url.clone()), "{}"))
+    }
+
+    if p.indexable {
+        if p.og_title is .None || p.og_image is .None {
+            issues.push(make_issue(
+                "social.missing_og",
+                .Info,
+                .Some(p.id),
+                .Some(p.url.clone()),
+                "{\"has_og_title\":${if p.og_title is .Some(_) { "true" } else { "false" }},\"has_og_image\":${if p.og_image is .Some(_) { "true" } else { "false" }}}",
+            ))
+        }
+        if p.twitter_card is .None {
+            issues.push(make_issue("social.missing_twitter_card", .Info, .Some(p.id), .Some(p.url.clone()), "{}"))
+        }
+    }
+
+    if p.h1_count == 0 {
+        issues.push(make_issue("heading.missing_h1", .Warn, .Some(p.id), .Some(p.url.clone()), "{}"))
+    } else if p.h1_count > 1 {
+        issues.push(make_issue("heading.multiple_h1", .Info, .Some(p.id), .Some(p.url.clone()), "{\"h1_count\":${p.h1_count}}"))
+    }
+    if p.heading_skipped {
+        issues.push(make_issue("heading.skipped_level", .Info, .Some(p.id), .Some(p.url.clone()), "{}"))
+    }
+
+    if meta.slow_page_ms > 0 && p.fetch_ms > meta.slow_page_ms {
+        issues.push(make_issue(
+            "perf.slow_page",
+            .Warn,
+            .Some(p.id),
+            .Some(p.url.clone()),
+            "{\"fetch_ms\":${p.fetch_ms},\"threshold_ms\":${meta.slow_page_ms}}",
+        ))
+    }
+    if meta.large_html_bytes > 0 && p.html_bytes > meta.large_html_bytes {
+        issues.push(make_issue(
+            "perf.large_html",
+            .Warn,
+            .Some(p.id),
+            .Some(p.url.clone()),
+            "{\"html_bytes\":${p.html_bytes},\"threshold_bytes\":${meta.large_html_bytes}}",
+        ))
+    }
+    if p.indexable && p.html_bytes >= 102_400 && p.text_ratio_bps < 200 {
+        issues.push(make_issue(
+            "geo.high_html_bloat",
+            .Warn,
+            .Some(p.id),
+            .Some(p.url.clone()),
+            "{\"html_bytes\":${p.html_bytes},\"text_ratio_bps\":${p.text_ratio_bps}}",
+        ))
+    }
+
+    if p.indexable && p.word_count < 150 {
+        issues.push(make_issue("content.thin", .Warn, .Some(p.id), .Some(p.url.clone()), "{\"word_count\":${p.word_count}}"))
+    }
+
+    if p.img_missing_alt > 0 {
+        issues.push(make_issue(
+            "media.missing_alt",
+            .Info,
+            .Some(p.id),
+            .Some(p.url.clone()),
+            "{\"missing\":${p.img_missing_alt},\"total\":${p.img_count}}",
+        ))
+    }
+    if p.img_missing_dims > 0 {
+        issues.push(make_issue(
+            "media.img_missing_dimensions",
+            .Info,
+            .Some(p.id),
+            .Some(p.url.clone()),
+            "{\"missing\":${p.img_missing_dims},\"total\":${p.img_count}}",
+        ))
+    }
+
+    if p.schema_error_count > 0 {
+        issues.push(make_issue(
+            "geo.invalid_jsonld",
+            .Error,
+            .Some(p.id),
+            .Some(p.url.clone()),
+            "{\"errors\":${p.schema_error_count}}",
+        ))
+    } else if !p.has_schema && p.indexable {
+        issues.push(make_issue("geo.missing_schema", .Info, .Some(p.id), .Some(p.url.clone()), "{}"))
+    }
+    if p.schema_warnings_json != "[]" && !p.schema_warnings_json.is_empty() {
+        issues.push(make_issue(
+            "geo.schema_incomplete",
+            .Warn,
+            .Some(p.id),
+            .Some(p.url.clone()),
+            "{\"missing\":${p.schema_warnings_json}}",
+        ))
+    }
+}
+
+/// Canonical hreflang validation shared by in-memory and streaming WAL finalizers.
+pub fn evaluate_hreflang_rules(
+    hreflangs: [HreflangRecord],
+    lookup: CompactPageLookup,
+    mut issues: Vec<IssueRecord>,
+) {
+    let hl_pairs: Set<UrlFingerprint> = Set.new()
+    for hl in hreflangs {
+        if lookup.id_to_idx.lookup(hl.src_id) is .Some(si) {
+            hl_pairs.insert(fingerprint_url_128("${lookup.final_urls[si.to_u64()]}->${hl.dst_url}"))
+        }
+    }
+    for hl in hreflangs {
+        let src_url = match lookup.id_to_idx.lookup(hl.src_id) {
+            .Some(si) => lookup.final_urls[si.to_u64()].clone(),
+            .None => "",
+        }
+        if !is_valid_hreflang(hl.lang) {
+            issues.push(make_issue(
+                "hreflang.invalid_code",
+                .Warn,
+                .Some(hl.src_id),
+                .Some(src_url.clone()),
+                "{\"lang\":${std.json.encode(hl.lang)},\"target\":${std.json.encode(hl.dst_url)}}",
+            ))
+        }
+        if lookup.url_to_idx.lookup(fingerprint_url_128(hl.dst_url)) is .Some(di) {
+            let diu = di.to_u64()
+            let dst_st = lookup.statuses[diu]
+            let dst_fu = lookup.final_urls[diu]
+            if dst_st < 200 || dst_st >= 300 {
+                issues.push(make_issue(
+                    "hreflang.non_200",
+                    .Error,
+                    .Some(hl.src_id),
+                    .Some(src_url.clone()),
+                    "{\"lang\":${std.json.encode(hl.lang)},\"target\":${std.json.encode(hl.dst_url)},\"status\":$dst_st}",
+                ))
+            } else if dst_fu != src_url && !hl_pairs.contains(fingerprint_url_128("${dst_fu}->$src_url")) {
+                issues.push(make_issue(
+                    "hreflang.missing_return_tag",
+                    .Warn,
+                    .Some(hl.src_id),
+                    .Some(src_url.clone()),
+                    "{\"lang\":${std.json.encode(hl.lang)},\"target\":${std.json.encode(hl.dst_url)}}",
+                ))
+            }
+        }
+    }
+}
+
+/// Canonical O(N) 4-band LSH SimHash near-duplicate detector (Hamming <= 3, capped at 500 findings).
+pub fn evaluate_simhash_near_duplicates(
+    sim_ids: [i64],
+    sim_urls: [str],
+    sim_exact: [i64],
+    sim_hashes: [u64],
+    sim_bands: Map<u64, Vec<u64>>,
+    mut issues: Vec<IssueRecord>,
+) {
+    let near_seen: Set<u64> = Set.new()
+    let dup_emitted: u64 = 0
+    for idx_a in 0..sim_ids.len {
+        if dup_emitted >= 500 { break }
+        if near_seen.contains(idx_a) { continue }
+        let ha = sim_hashes[idx_a]
+        let ea = sim_exact[idx_a]
+        let found_dup = false
+        for band in 0u64..4u64 {
+            if found_dup { break }
+            let chunk = (ha >> (band * 16u64)) & 0xffffu64
+            let bkey = (band << 16u64) | chunk
+            if sim_bands.lookup(bkey) is .Some(bucket) {
+                for idx_b in bucket {
+                    if idx_b == idx_a { continue }
+                    if sim_urls[idx_b] <= sim_urls[idx_a] { continue }
+                    if sim_exact[idx_b] == ea { continue }
+                    let dist = hamming_distance_u64(ha, sim_hashes[idx_b])
+                    if dist <= 3 {
+                        issues.push(make_issue(
+                            "content.near_duplicate",
+                            .Warn,
+                            .Some(sim_ids[idx_a]),
+                            .Some(sim_urls[idx_a].clone()),
+                            "{\"duplicate_of\":${std.json.encode(sim_urls[idx_b])},\"hamming\":$dist}",
+                        ))
+                        near_seen.insert(idx_a)
+                        dup_emitted += 1
+                        found_dup = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Canonical site-wide audit rules (robots blocked, sitemap gaps, GEO/AI bots, JS diff, external links,
+/// broken images, and custom `--grep`/`--grep-missing` matches) shared by both finalizers.
+pub fn evaluate_site_wide_rules(
+    seed_origin: str,
+    graph_usable: bool,
+    blocked_linked_urls: [str],
+    sitemap_urls: [str],
+    ai_bots: [AiBotStatus],
+    llms_txt_status: i64,
+    llms_txt_bytes: i64,
+    llms_links: [LlmsLinkRecord],
+    js_diffs: [JsDiffRecord],
+    external_statuses: [(str, i64)],
+    broken_images: [(i64, str, str, i64)],
+    custom_matches: [CustomMatchRecord],
+    lookup: CompactPageLookup,
+    mut issues: Vec<IssueRecord>,
+) {
+    for bu in blocked_linked_urls {
+        issues.push(make_issue("robots.linked_but_blocked", .Warn, .None, .Some(bu.clone()), "{}"))
+    }
+    if graph_usable {
+        for su in sitemap_urls {
+            if !lookup.url_to_idx.contains(fingerprint_url_128(su)) {
+                issues.push(make_issue("sitemap.missing_from_crawl", .Warn, .None, .Some(su.clone()), "{}"))
+            }
+        }
+    }
+
+    let blocked_bots = [
+        ab.bot_name.clone()
+        for ab in ai_bots
+        if !ab.allowed_root && (ab.bot_name == "GPTBot" || ab.bot_name == "OAI-SearchBot" ||
+            ab.bot_name == "ClaudeBot" || ab.bot_name == "PerplexityBot")
+    ]
+    if !blocked_bots.is_empty() {
+        issues.push(make_issue(
+            "geo.ai_bot_blocked",
+            .Warn,
+            .None,
+            .Some("${seed_origin}/robots.txt"),
+            "{\"blocked_bots\":${std.json.encode(blocked_bots)}}",
+        ))
+    }
+    if llms_txt_status < 200 || llms_txt_status >= 300 || llms_txt_bytes == 0 {
+        issues.push(make_issue(
+            "geo.missing_llms_txt",
+            .Info,
+            .None,
+            .Some("${seed_origin}/llms.txt"),
+            "{\"status\":$llms_txt_status}",
+        ))
+    }
+    for ll in llms_links {
+        if ll.status == 0 || ll.status >= 400 {
+            issues.push(make_issue(
+                "geo.llms_txt_broken_link",
+                .Error,
+                .None,
+                .Some(ll.url.clone()),
+                "{\"section\":${std.json.encode(ll.section)},\"status\":${ll.status}}",
+            ))
+        }
+    }
+
+    for jd in js_diffs {
+        let word_drop = jd.csr_word_count >= 100 && (jd.ssr_word_count * 100) < (jd.csr_word_count * 60)
+        let link_drop = jd.csr_links >= 5 && (jd.ssr_links * 100) < (jd.csr_links * 60)
+        if word_drop || link_drop || jd.canonical_changed || jd.schema_added_by_js {
+            let purl: Option<str> = match lookup.id_to_idx.lookup(jd.page_id) {
+                .Some(pi) => .Some(lookup.urls[pi.to_u64()].clone()),
+                .None => .None,
+            }
+            issues.push(make_issue(
+                "geo.js_only_content",
+                .Warn,
+                .Some(jd.page_id),
+                purl,
+                "{\"ssr_words\":${jd.ssr_word_count},\"csr_words\":${jd.csr_word_count},\"ssr_links\":${jd.ssr_links},\"csr_links\":${jd.csr_links},\"schema_added_by_js\":${if jd.schema_added_by_js { "true" } else { "false" }}}",
+            ))
+        }
+    }
+
+    for (eu, st) in external_statuses {
+        if st == 0 || st >= 400 {
+            issues.push(make_issue("graph.broken_external_link", .Warn, .None, .Some(eu.clone()), "{\"status\":$st}"))
+        }
+    }
+    for (pid, purl, iurl, st) in broken_images {
+        issues.push(make_issue(
+            "media.broken_image",
+            .Error,
+            .Some(pid),
+            .Some(purl.clone()),
+            "{\"image\":${std.json.encode(iurl)},\"status\":$st}",
+        ))
+    }
+
+    for cm in custom_matches {
+        if cm.kind == CustomMatchKind.Grep.as_str() && cm.matched {
+            issues.push(make_issue(
+                "custom.grep_match",
+                .Info,
+                .Some(cm.page_id),
+                .Some(cm.url.clone()),
+                "{\"pattern\":${std.json.encode(cm.rule_name)},\"snippet\":${std.json.encode(cm.value)}}",
+            ))
+        } else if cm.kind == CustomMatchKind.GrepMissing.as_str() && !cm.matched {
+            issues.push(make_issue(
+                "custom.grep_missing",
+                .Warn,
+                .Some(cm.page_id),
+                .Some(cm.url.clone()),
+                "{\"pattern\":${std.json.encode(cm.rule_name)}}",
+            ))
+        }
+    }
+}
+
+/// Finalize an in-memory crawl snapshot: infer URL templates, resolve edge `dst_id`s, compute
+/// inbound/outbound counts, run packed CSR BFS click depths, and run all 55 canonical crawl audit checks.
+pub fn finalize_snapshot(move snap: CrawlSnapshot) -> CrawlSnapshot {
+    cluster_url_templates(mut snap.pages)
+    let n = snap.pages.len()
+
+    let ids: Vec<i64> = Vec.with_capacity<i64>(n)
+    let urls: Vec<str> = Vec.with_capacity<str>(n)
+    let final_urls: Vec<str> = Vec.with_capacity<str>(n)
+    let statuses: Vec<i64> = Vec.with_capacity<i64>(n)
+    let canonical_mismatches: Vec<bool> = Vec.with_capacity<bool>(n)
+    let canonicals: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
+    let url_to_idx: Map<UrlFingerprint, u32> = Map.new()
+    let id_to_idx: Map<i64, u32> = Map.new()
+
+    for i in 0..n {
+        let p = snap.pages[i]
+        let iu = i.to_u32()
+        ids.push(p.id)
+        urls.push(p.url.clone())
+        final_urls.push(p.final_url.clone())
+        statuses.push(p.status)
+        canonical_mismatches.push(p.canonical_mismatch)
+        canonicals.push(p.canonical.clone())
+        url_to_idx.insert(fingerprint_url_128(p.url), iu)
+        if p.final_url != p.url {
+            let ffp = fingerprint_url_128(p.final_url)
+            if !url_to_idx.contains(ffp) { url_to_idx.insert(ffp, iu) }
+        }
+        id_to_idx.insert(p.id, iu)
+    }
+
+    let lookup = CompactPageLookup {
+        ids,
+        urls,
+        final_urls,
+        statuses,
+        canonical_mismatches,
+        canonicals,
+        url_to_idx,
+        id_to_idx,
+    }
+
+    let inbounds: Vec<i64> = Vec.filled<i64>(n, 0)
+    let outbounds: Vec<i64> = Vec.filled<i64>(n, 0)
+    let csr_edges: Vec<(u32, u32)> = []
+
+    for ei in 0..snap.edges.len() {
+        let dir = snap.edges[ei].direction.clone()
+        let dst_url = snap.edges[ei].dst_url.clone()
+        let link_type = snap.edges[ei].link_type.clone()
+        let src_id = snap.edges[ei].src_id
+        if dir == LinkDirection.Internal.as_str() {
+            if lookup.url_to_idx.lookup(fingerprint_url_128(dst_url)) is .Some(dst_i) {
+                let dst_iu = dst_i.to_u64()
+                let dst_id = snap.pages[dst_iu].id
+                snap.edges[ei].dst_id = .Some(dst_id)
+                if is_navigational_link_type(link_type) && dst_id != src_id {
+                    if lookup.id_to_idx.lookup(src_id) is .Some(src_i) {
+                        let src_iu = src_i.to_u64()
+                        outbounds[src_iu] = outbounds[src_iu] + 1
+                        inbounds[dst_iu] = inbounds[dst_iu] + 1
+                        csr_edges.push((src_i, dst_i))
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        snap.pages[i].inbound_count = inbounds[i]
+        snap.pages[i].outbound_count = outbounds[i]
+    }
+
+    let seed_idx: u64 = match lookup.url_to_idx.lookup(fingerprint_url_128(snap.target)) {
+        .Some(ix) => ix.to_u64(),
+        .None => 0,
+    }
+    let reachable_from_seed: Vec<bool> = Vec.filled<bool>(n, false)
+    if n > 0 && snap.mode == CrawlMode.Spider.as_str() {
+        let csr = build_csr_graph(n, csr_edges.view_of())
+        let depths = run_bfs_depths_csr(csr, seed_idx.to_u32())
+        for i in 0..n {
+            if depths[i] >= 0 {
+                snap.pages[i].depth = depths[i]
+                reachable_from_seed[i] = true
+            }
+        }
+    }
+
+    let issues: Vec<IssueRecord> = []
+    let redir_counts: Map<UrlFingerprint, i64> = Map.new()
+    for r in snap.redirects {
+        let fp = fingerprint_url_128(r.src_url)
+        redir_counts.insert(fp, (redir_counts.lookup(fp) ?? 0) + 1)
+    }
+
+    let rule_meta = PageRuleMeta {
+        graph_usable: snap.graph_usable,
+        slow_page_ms: snap.slow_page_ms,
+        large_html_bytes: snap.large_html_bytes,
+        seed_idx,
+    }
+    let trailing_slash_seen: Set<UrlFingerprint> = Set.new()
+    let title_groups: Map<str, Vec<str>> = Map.new()
+    let desc_groups: Map<str, Vec<str>> = Map.new()
+    let exact_groups: Map<i64, Vec<str>> = Map.new()
+    let sim_ids: Vec<i64> = []
+    let sim_urls: Vec<str> = []
+    let sim_exact: Vec<i64> = []
+    let sim_hashes: Vec<u64> = []
+    let sim_bands: Map<u64, Vec<u64>> = Map.new()
+
+    for i in 0..n {
+        let p = snap.pages[i]
+        let hops = redir_counts.lookup(fingerprint_url_128(p.url)) ?? 0
+        evaluate_page_rules(p, i, reachable_from_seed[i], hops, rule_meta, lookup, mut trailing_slash_seen, mut issues)
+        index_page_for_simhash(p, mut sim_ids, mut sim_urls, mut sim_exact, mut sim_hashes, mut sim_bands)
+
+        if p.status >= 200 && p.status < 300 && is_html_content_type(p.content_type) && p.indexable {
+            if p.title is .Some(t) {
+                let key = ascii_lower(t)
+                let grp = title_groups.lookup(key) ?? []
+                grp.push(p.url.clone())
+                title_groups.insert(key, grp)
+            }
+            if p.description is .Some(d) {
+                let key = ascii_lower(d)
+                let grp = desc_groups.lookup(key) ?? []
+                grp.push(p.url.clone())
+                desc_groups.insert(key, grp)
+            }
+            if p.word_count >= 50 && p.exact_text_hash != 0 {
+                let eg = exact_groups.lookup(p.exact_text_hash) ?? []
+                eg.push(p.url.clone())
+                exact_groups.insert(p.exact_text_hash, eg)
+            }
+        }
+    }
+
+    evaluate_hreflang_rules(snap.hreflangs.view_of(), lookup, mut issues)
+
+    let broken_internal_seen: Set<UrlFingerprint> = Set.new()
+    for e in snap.edges {
+        if e.direction == LinkDirection.Internal.as_str() && is_navigational_link_type(e.link_type) {
+            if e.dst_id is .Some(did) {
+                if lookup.id_to_idx.lookup(did) is .Some(didx_u32) {
+                    let dst_page = snap.pages[didx_u32.to_u64()]
+                    if dst_page.status >= 400 || dst_page.fetch_error is .Some(_) {
+                        let bkey = fingerprint_url_128("${e.src_id}->${dst_page.url}")
+                        if !broken_internal_seen.contains(bkey) {
+                            broken_internal_seen.insert(bkey)
+                            let src_url = match lookup.id_to_idx.lookup(e.src_id) {
+                                .Some(si) => lookup.urls[si.to_u64()].clone(),
+                                .None => "",
+                            }
+                            issues.push(make_issue(
+                                "graph.broken_internal_link",
+                                .Error,
+                                .Some(e.src_id),
+                                .Some(src_url),
+                                "{\"target\":${std.json.encode(dst_page.url)},\"status\":${dst_page.status}}",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for tk in title_groups.keys_view() {
+        if title_groups.lookup(tk) is .Some(grp) {
+            if grp.len() > 1 {
+                grp.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                let total = grp.len()
+                let capped = if total > 10 { grp.slice(0, 10) } else { grp }
+                issues.push(make_issue("meta.duplicate_title", .Warn, .None, .Some(capped[0].clone()), "{\"count\":$total,\"urls\":${std.json.encode(capped)}}"))
+            }
+        }
+    }
+    for dk in desc_groups.keys_view() {
+        if desc_groups.lookup(dk) is .Some(grp) {
+            if grp.len() > 1 {
+                grp.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                let total = grp.len()
+                let capped = if total > 10 { grp.slice(0, 10) } else { grp }
+                issues.push(make_issue("meta.duplicate_description", .Warn, .None, .Some(capped[0].clone()), "{\"count\":$total,\"urls\":${std.json.encode(capped)}}"))
+            }
+        }
+    }
+    for ek in exact_groups.keys_view() {
+        if exact_groups.lookup(ek) is .Some(grp) {
+            if grp.len() > 1 {
+                grp.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                let total = grp.len()
+                let capped = if total > 10 { grp.slice(0, 10) } else { grp }
+                issues.push(make_issue("content.exact_duplicate", .Warn, .None, .Some(capped[0].clone()), "{\"count\":$total,\"urls\":${std.json.encode(capped)}}"))
+            }
+        }
+    }
+
+    evaluate_simhash_near_duplicates(sim_ids.view_of(), sim_urls.view_of(), sim_exact.view_of(), sim_hashes.view_of(), sim_bands, mut issues)
+    evaluate_site_wide_rules(
+        snap.seed_origin,
+        snap.graph_usable,
+        snap.blocked_linked_urls.view_of(),
+        snap.sitemap_urls.view_of(),
+        snap.ai_bots.view_of(),
+        snap.llms_txt_status,
+        snap.llms_txt_bytes,
+        snap.llms_links.view_of(),
+        snap.js_diffs.view_of(),
+        snap.external_statuses.view_of(),
+        snap.broken_images.view_of(),
+        snap.custom_matches.view_of(),
+        lookup,
+        mut issues,
+    )
+
+    snap.issues = issues
+    snap
+}

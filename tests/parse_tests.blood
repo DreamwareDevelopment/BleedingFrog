@@ -1,0 +1,274 @@
+/// Pure offline unit tests for URL normalization, robots.txt, llms.txt, sitemaps,
+/// streaming HTML5 extraction, CSS selectors, Schema.org validation, SimHash, and domain enums.
+namespace bleedingfrog
+
+test "parse: url normalization strips fragments, default ports, and tracking params" {
+    assert normalize_url("HTTPS://Example.COM:443/docs/?utm_source=x&id=42&fbclid=abc#top", .Tracking) ==
+        .Some("https://example.com/docs/?id=42")
+    assert normalize_url("https://example.com/a/b?q=1&utm_medium=email", .All) ==
+        .Some("https://example.com/a/b")
+    assert normalize_url("https://example.com/a/b?utm_source=keep", .None) ==
+        .Some("https://example.com/a/b?utm_source=keep")
+    assert normalize_url("mailto:hi@example.com", .Tracking) is .None
+    assert normalize_url("javascript:void(0)", .Tracking) is .None
+    assert normalize_url("https://example.com", .Tracking) == .Some("https://example.com/")
+}
+
+test "parse: relative url resolution, subdomain scoping, and binary filter" {
+    assert resolve_and_normalize("https://example.com/blog/post.html", "../about?utm_campaign=1#bio", .Tracking) ==
+        .Some("https://example.com/about")
+    assert resolve_and_normalize("https://example.com/dir/", "//cdn.example.com/a.html", .Tracking) ==
+        .Some("https://cdn.example.com/a.html")
+    assert host_in_scope("example.com", "example.com", false)
+    assert !host_in_scope("example.com", "docs.example.com", false)
+    assert host_in_scope("example.com", "docs.example.com", true)
+    assert !host_in_scope("example.com", "evil-example.com", true)
+    assert is_likely_binary_url("https://example.com/brochure.PDF")
+    assert !is_likely_binary_url("https://example.com/pricing")
+}
+
+test "parse: robots.txt RFC 9309 specificity, AI bots, sitemaps, and crawl-delay" {
+    let raw = """
+    # Global rules
+    User-agent: *
+    Disallow: /admin
+    Allow: /admin/public
+    Crawl-delay: 2
+
+    User-agent: GPTBot
+    User-agent: ClaudeBot
+    Disallow: /
+
+    Sitemap: https://example.com/sitemap.xml
+    """
+    let doc = parse_robots(raw)
+    assert doc.sitemaps.len() == 1
+    assert doc.sitemaps[0] == "https://example.com/sitemap.xml"
+    assert !robots_is_allowed(doc, "BleedingFrog", "/admin/secret")
+    assert robots_is_allowed(doc, "BleedingFrog", "/admin/public/help")
+    assert robots_crawl_delay_ms(doc, "BleedingFrog") == .Some(2_000)
+
+    let bots = evaluate_ai_bots(doc)
+    let gpt_blocked = false
+    let claude_blocked = false
+    let perplexity_allowed = false
+    for b in bots {
+        if b.bot_name == "GPTBot" && !b.allowed_root { gpt_blocked = true }
+        if b.bot_name == "ClaudeBot" && !b.allowed_root { claude_blocked = true }
+        if b.bot_name == "PerplexityBot" && b.allowed_root { perplexity_allowed = true }
+    }
+    assert gpt_blocked && claude_blocked && perplexity_allowed
+}
+
+test "parse: llms.txt extracts H1 title, blockquote summary, H2 sections, and markdown links" {
+    let raw = """
+    # Acme Platform
+
+    > Developer docs and API references for Acme.
+
+    ## Core Guides
+    - [Getting Started](https://acme.test/docs/start): Quickstart guide
+    - [Pricing](/pricing): Plans and limits
+
+    ## API
+    - [REST Reference](https://acme.test/api/rest)
+    """
+    let parsed = parse_llms_txt(raw)
+    assert parsed.title == .Some("Acme Platform")
+    assert parsed.summary == .Some("Developer docs and API references for Acme.")
+    assert parsed.section_count == 2
+    assert parsed.links.len() == 3
+    assert parsed.links[0].section == "Core Guides"
+    assert parsed.links[1].url == "/pricing"
+    assert parsed.links[2].section == "API"
+}
+
+test "parse: sitemap urlset, sitemapindex, and malformed xml handling" {
+    let urlset = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <url><loc>https://example.com/</loc><lastmod>2026-01-01</lastmod></url>
+      <url><loc>https://example.com/blog/one</loc></url>
+    </urlset>
+    """
+    let p1 = parse_sitemap(std.bytes.of_str(urlset).view_of())
+    assert p1.kind == "urlset" && p1.urls.len() == 2 && p1.error is .None
+
+    let idx = """
+    <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+      <sitemap><loc>https://example.com/sitemap-posts.xml</loc></sitemap>
+    </sitemapindex>
+    """
+    let p2 = parse_sitemap(std.bytes.of_str(idx).view_of())
+    assert p2.kind == "sitemapindex" && p2.child_sitemaps.len() == 1
+
+    let bad = parse_sitemap(std.bytes.of_str("<urlset><url a=\"unclosed").view_of())
+    assert bad.error is .Some(_)
+    let empty = parse_sitemap(std.bytes.of_str("   \n  ").view_of())
+    assert empty.kind == "error" && empty.error is .Some(_)
+}
+
+test "parse: adversarial HTML5 entities, script tags, base href, OpenGraph, hreflang, and pagination" {
+    let raw_doc = """
+    <!doctype html>
+    <html lang="en-US">
+      <head>
+        <base href="https://example.com/sub/">
+        <title>Tom &amp; Jerry &mdash; Guide</title>
+        <meta name="description" content="A &quot;clean&quot; guide.">
+        <meta name="robots" content="index, follow">
+        <meta property="og:title" content="OG Guide">
+        <meta property="og:image" content="https://example.com/og.png">
+        <meta name="twitter:card" content="summary_large_image">
+        <link rel="canonical" href="https://example.com/sub/guide">
+        <link rel="next" href="page-2">
+        <link rel="prev" href="page-0">
+        <link rel="alternate" hreflang="en-US" href="https://example.com/sub/guide">
+        <link rel="alternate" hreflang="es" href="https://example.com/es/guide">
+        <script>let fake = "<h1>Not A Heading</h1><a href='/fake'>x</a>";</script>
+      </head>
+      <body>
+        <h1>Real Heading &amp; Title</h1>
+        <h2>Subheading</h2>
+        <p>Visible content words inside the body.</p>
+        <img src="hero.png" alt="Hero" width="800" height="600">
+        <img src="http://cdn.insecure.test/bad.png">
+        <a href="child" rel="noopener">Child Link</a>
+      </body>
+    </html>
+    """
+    let doc_bytes = std.bytes.Bytes.new()
+    doc_bytes.push_byte(0xef)
+    doc_bytes.push_byte(0xbb)
+    doc_bytes.push_byte(0xbf)
+    doc_bytes.push_str(raw_doc)
+    let p = extract_html(doc_bytes.view_of())
+    assert p.lang == .Some("en-US")
+    assert p.base_href == .Some("https://example.com/sub/")
+    assert p.title == .Some("Tom & Jerry — Guide")
+    assert p.description == .Some("A \"clean\" guide.")
+    assert p.og_title == .Some("OG Guide")
+    assert p.twitter_card == .Some("summary_large_image")
+    assert p.rel_next == .Some("page-2")
+    assert p.rel_prev == .Some("page-0")
+    assert p.hreflangs.len() == 2
+    assert p.h1s.len() == 1 && p.h1s[0] == "Real Heading & Title"
+    assert p.img_count == 2 && p.img_missing_alt == 1 && p.img_missing_dims == 1
+    assert p.links.len() == 1 && p.links[0].href == "child"
+}
+
+test "parse: JSON-LD Schema.org required-property validator and malformed syntax counter" {
+    let doc = """
+    <html><head>
+      <script type="application/ld+json">
+        {"@context":"https://schema.org","@graph":[
+          {"@type":"Article","headline":"Complete","author":"Jane","datePublished":"2026-01-01"},
+          {"@type":"Product","name":"Widget"},
+          {"@type":"LocalBusiness","name":"Shop Without Contact"}
+        ]}
+      </script>
+      <script type="application/ld+json">{broken json</script>
+    </head><body><h1>Test</h1></body></html>
+    """
+    let p = extract_html(std.bytes.of_str(doc).view_of())
+    assert p.schema_types.contains("Article")
+    assert p.schema_types.contains("Product")
+    assert p.schema_types.contains("LocalBusiness")
+    assert p.schema_error_count == 1
+    assert p.schema_warnings.contains("Product:missing_offers")
+    assert p.schema_warnings.contains("LocalBusiness:missing_address_or_telephone")
+    assert !p.schema_warnings.contains("Article:missing_headline")
+}
+
+test "parse: streaming CSS selector extraction supports tag, class, id, child, descendant, attr, and ::attr" {
+    let doc = """
+    <html><body>
+      <main id="content">
+        <article class="card featured" data-sku="BF-9000">
+          <div class="price-box"><span class="price">$$149.00</span></div>
+          <a class="cta" href="https://shop.test/buy">Buy Now</a>
+        </article>
+      </main>
+    </body></html>
+    """
+    let rules: Vec<CssSelectorRule> = [
+        CssSelectorRule { name: "price", raw_selector: "#content article.card > div.price-box span.price" },
+        CssSelectorRule { name: "sku", raw_selector: "article[data-sku=BF-9000]::attr(data-sku)" },
+        CssSelectorRule { name: "cta_href", raw_selector: "article .cta::attr(href)" },
+        CssSelectorRule { name: "cta_text", raw_selector: "article > a.cta" },
+    ]
+    let p = extract_html_with_selectors(std.bytes.of_str(doc).view_of(), rules.view_of())
+    let found_price = false
+    let found_sku = false
+    let found_href = false
+    let found_text = false
+    for h in p.selector_hits {
+        if h.name == "price" && h.value == "$$149.00" { found_price = true }
+        if h.name == "sku" && h.value == "BF-9000" { found_sku = true }
+        if h.name == "cta_href" && h.value == "https://shop.test/buy" { found_href = true }
+        if h.name == "cta_text" && h.value == "Buy Now" { found_text = true }
+    }
+    assert found_price && found_sku && found_href && found_text
+}
+
+test "parse: GEO citability metrics (readability, tokens, structured elements, heading skip)" {
+    let doc = """
+    <html><body>
+      <h1>Main Guide</h1>
+      <h3>Skipped Straight To H3</h3>
+      <time datetime="2026-12-29">Dec 29, 2026</time>
+      <p>Fast sites rank well. Clear prose helps users read quickly. Short words keep reading easy. Clean HTML aids bots. Good links guide crawlers.</p>
+      <p>Simple text makes answers clear. Agents parse clean pages fast. Real facts beat fluff. Good data wins search. Build fast tools.</p>
+      <table><tr><td>A</td></tr></table>
+      <ul><li>One</li><li>Two</li></ul>
+      <pre><code>bleedingfrog crawl https://example.com</code></pre>
+      <blockquote>Quoted benchmark result.</blockquote>
+    </body></html>
+    """
+    let p = extract_html(std.bytes.of_str(doc).view_of())
+    assert p.heading_skipped
+    assert p.has_time_tag
+    assert p.tables_count == 1 && p.lists_count == 1 && p.code_blocks == 1 && p.blockquotes_count == 1
+    assert p.word_count >= 40 && p.tokens_est >= 50
+    assert p.readability_bps > 4_000 && p.readability_bps <= 10_000
+}
+
+test "parse: SimHash near-duplicate similarity vs distinct documents" {
+    let a = make_filler_body("alpha").split(" ")
+    let b = "${make_filler_body("alpha")} tiny".split(" ")
+    let c = make_filler_body("completely_different_topic_xyz").split(" ")
+    let ha = compute_simhash64(a.view_of())
+    let hb = compute_simhash64(b.view_of())
+    let hc = compute_simhash64(c.view_of())
+    assert hamming_distance_u64(ha, hb) <= 3
+    assert hamming_distance_u64(ha, hc) > 8
+}
+
+test "parse: BCP 47 hreflang validator accepts valid tags and rejects malformed ones" {
+    assert is_valid_hreflang("en")
+    assert is_valid_hreflang("en-US")
+    assert is_valid_hreflang("zh-Hans-CN")
+    assert is_valid_hreflang("es-419")
+    assert is_valid_hreflang("x-default")
+    assert !is_valid_hreflang("")
+    assert !is_valid_hreflang("english")
+    assert !is_valid_hreflang("en_US")
+    assert !is_valid_hreflang("12-US")
+}
+
+test "parse: typed domain enums enforce exhaustive wire mappings and gates" {
+    assert ExitCode.Ok.code() == 0 && ExitCode.GateFailed.code() == 1 && ExitCode.Usage.code() == 2
+    assert ExitCode.StorageError.code() == 3 && ExitCode.PolicyBlocked.code() == 4 && ExitCode.Unreachable.code() == 5
+    assert Severity.from_str("ERROR") == .Some(.Error)
+    assert Severity.Error.sarif_level() == "error"
+    assert Severity.Warn.sarif_level() == "warning"
+    assert Severity.Info.sarif_level() == "note"
+    assert Severity.Error.triage_base() > Severity.Warn.triage_base()
+    assert Severity.Warn.triage_cap() > Severity.Info.triage_cap()
+    assert ExportTable.from_str("custom") == .Some(.CustomMatches)
+    assert ExportTable.from_str("unknown_tbl") is .None
+    assert ExportTable.Pages.is_prose_column("title")
+    assert !ExportTable.Pages.is_prose_column("status")
+    assert FailOnLevel.Error.is_tripped(1, 0) && !FailOnLevel.Error.is_tripped(0, 5)
+    assert FailOnLevel.Warn.is_tripped(0, 1) && !FailOnLevel.None.is_tripped(9, 9)
+}

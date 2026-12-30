@@ -1,0 +1,202 @@
+/// Bounded sitemap.xml, sitemapindex, plain-text sitemap parser (`pkg/xml.Scanner`),
+/// and XML-escaped clean sitemap.xml generator.
+namespace bleedingfrog
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SitemapEntry {
+    pub loc: str
+    pub lastmod: Option<str>
+    pub priority: Option<str>
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ParsedSitemap {
+    pub kind: str          // "urlset" | "sitemapindex" | "text" | "error"
+    pub urls: Vec<SitemapEntry>
+    pub child_sitemaps: Vec<str>
+    pub error: Option<str>
+}
+
+priv const MAX_SITEMAP_URLS: u64 = 50_000
+priv const MAX_CHILD_SITEMAPS: u64 = 256
+
+pub fn parse_sitemap(raw_data: [u8]) -> ParsedSitemap {
+    let data = if raw_data.len >= 3 && raw_data[0] == 0xef && raw_data[1] == 0xbb && raw_data[2] == 0xbf {
+        raw_data[3..raw_data.len]
+    } else {
+        raw_data
+    }
+    let first_non_ws: u64 = 0
+    while first_non_ws < data.len {
+        let b = data[first_non_ws]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            first_non_ws += 1
+        } else {
+            break
+        }
+    }
+    if first_non_ws == data.len {
+        return ParsedSitemap {
+            kind: "error",
+            urls: [],
+            child_sitemaps: [],
+            error: .Some("empty sitemap"),
+        }
+    }
+    if data[first_non_ws] != '<' {
+        let text = std.text.from_utf8_slice(data) catch {
+            std.Malformed { .. } => return ParsedSitemap {
+                kind: "error",
+                urls: [],
+                child_sitemaps: [],
+                error: .Some("invalid utf-8 sitemap"),
+            }
+        }
+        let urls: Vec<SitemapEntry> = []
+        for raw_line in text.lines() {
+            if urls.len() >= MAX_SITEMAP_URLS { break }
+            let line = raw_line.trim()
+            if line.starts_with("http://") || line.starts_with("https://") {
+                urls.push(SitemapEntry { loc: line, lastmod: .None, priority: .None })
+            }
+        }
+        return ParsedSitemap {
+            kind: "text",
+            urls,
+            child_sitemaps: [],
+            error: .None,
+        }
+    }
+
+    let scanner = xml.Scanner.new()
+    scanner.push(data)
+    scanner.finish()
+
+    let kind = "urlset"
+    let saw_root = false
+    let in_url = false
+    let in_sitemap = false
+    let active_field = ""
+    let cur_loc = ""
+    let cur_lastmod: Option<str> = .None
+    let cur_priority: Option<str> = .None
+    let field_buf = std.bytes.Bytes.new()
+
+    let urls: Vec<SitemapEntry> = []
+    let child_sitemaps: Vec<str> = []
+
+    loop {
+        let step = scanner.next() catch {
+            err => return ParsedSitemap {
+                kind: if saw_root { kind } else { "error" },
+                urls,
+                child_sitemaps,
+                error: .Some(std.text.show(err)),
+            }
+        }
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let name_bytes = token.local(buf)
+                        let name_raw = std.text.from_utf8_slice(name_bytes) ?? ""
+                        let tag = ascii_lower(name_raw)
+                        if !saw_root {
+                            saw_root = true
+                            if tag == "sitemapindex" {
+                                kind = "sitemapindex"
+                            } else if tag == "urlset" || tag == "feed" || tag == "rss" {
+                                kind = "urlset"
+                            }
+                        }
+                        if tag == "url" {
+                            in_url = true
+                            cur_loc = ""
+                            cur_lastmod = .None
+                            cur_priority = .None
+                        } else if tag == "sitemap" {
+                            in_sitemap = true
+                            cur_loc = ""
+                        } else if (in_url || in_sitemap) && (tag == "loc" || tag == "lastmod" || tag == "priority") {
+                            active_field = tag
+                            field_buf.clear()
+                        }
+                    },
+                    .EndTag => {
+                        let name_bytes = token.local(buf)
+                        let name_raw = std.text.from_utf8_slice(name_bytes) ?? ""
+                        let tag = ascii_lower(name_raw)
+                        if !active_field.is_empty() && tag == active_field {
+                            let val = xml.decode(field_buf.view_of()).trim()
+                            if active_field == "loc" {
+                                cur_loc = val
+                            } else if active_field == "lastmod" && !val.is_empty() {
+                                cur_lastmod = .Some(val)
+                            } else if active_field == "priority" && !val.is_empty() {
+                                cur_priority = .Some(val)
+                            }
+                            active_field = ""
+                            field_buf.clear()
+                        } else if tag == "url" && in_url {
+                            if !cur_loc.is_empty() && urls.len() < MAX_SITEMAP_URLS {
+                                urls.push(SitemapEntry {
+                                    loc: cur_loc.clone(),
+                                    lastmod: cur_lastmod.clone(),
+                                    priority: cur_priority.clone(),
+                                })
+                            }
+                            in_url = false
+                        } else if tag == "sitemap" && in_sitemap {
+                            if !cur_loc.is_empty() && child_sitemaps.len() < MAX_CHILD_SITEMAPS && !child_sitemaps.contains(cur_loc) {
+                                child_sitemaps.push(cur_loc.clone())
+                            }
+                            in_sitemap = false
+                        }
+                    },
+                    .Text | .Cdata => {
+                        if !active_field.is_empty() {
+                            field_buf.push_bytes(token.content(buf))
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+
+    ParsedSitemap {
+        kind,
+        urls,
+        child_sitemaps,
+        error: .None,
+    }
+}
+
+/// Generate a spec-compliant XML `<urlset>` from clean 200, indexable, non-redirected pages in a `.db`.
+pub fn generate_sitemap_xml(db_path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query(
+        "SELECT final_url, depth FROM pages WHERE status >= 200 AND status < 300 AND indexable = 1 AND canonical_mismatch = 0 ORDER BY depth ASC, inbound_count DESC, final_url ASC;"
+    )?
+    let out = std.bytes.Bytes.with_capacity(rs.rows.len() * 128 + 256)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
+    let seen: Set<str> = Set.new()
+    for r in rs.rows {
+        let u = cell_str(r, 0)
+        if u.is_empty() || seen.contains(u) { continue }
+        seen.insert(u.clone())
+        let depth = cell_i64(r, 1)
+        let prio = if depth == 0 { "1.0" } else if depth == 1 { "0.8" } else if depth == 2 { "0.6" } else { "0.4" }
+        out.push_str("  <url>\n    <loc>")
+        xml.escape_text(mut out, u)
+        out.push_str("</loc>\n    <priority>")
+        out.push_str(prio)
+        out.push_str("</priority>\n  </url>\n")
+    }
+    out.push_str("</urlset>\n")
+    out.to_str() ?? ""
+}

@@ -1,0 +1,367 @@
+/// Portable SQLite 3 (`pkg/bsqlite`) schema v1 DDL, snapshot/resume aggregates,
+/// prepared-statement cleanup helpers, and typed `OutRow` accessors.
+namespace bleedingfrog
+
+/// Complete in-memory crawl output persisted atomically to SQLite by [[save_crawl_snapshot]].
+pub struct CrawlSnapshot {
+    pub target: str
+    pub seed_origin: str
+    pub mode: str
+    pub started_at_ns: i64
+    pub finished_at_ns: i64
+    pub status: str
+    pub max_pages: u64
+    pub pages_discovered: u64
+    pub pages_crawled: u64
+    pub pages_queued: u64
+    pub truncated: bool
+    pub graph_usable: bool
+    pub robots_txt_status: i64
+    pub llms_txt_status: i64
+    pub llms_txt_bytes: i64
+    pub slow_page_ms: i64
+    pub large_html_bytes: i64
+    pub pages: Vec<PageRecord>
+    pub edges: Vec<EdgeRecord>
+    pub hreflangs: Vec<HreflangRecord>
+    pub custom_matches: Vec<CustomMatchRecord>
+    pub redirects: Vec<RedirectRecord>
+    pub sitemaps: Vec<SitemapRecord>
+    pub sitemap_urls: Vec<str>
+    pub ai_bots: Vec<AiBotStatus>
+    pub js_diffs: Vec<JsDiffRecord>
+    pub page_vitals: Vec<LabVitalsRecord> = []
+    pub llms_links: Vec<LlmsLinkRecord>
+    pub remaining_frontier: Vec<FrontierQueueRecord>
+    pub blocked_linked_urls: Vec<str>
+    pub external_statuses: Vec<(str, i64)>
+    pub broken_images: Vec<(i64, str, str, i64)>
+    pub issues: Vec<IssueRecord>
+}
+
+/// Prior crawl state hydrated from a `.db` snapshot to power `--resume`.
+pub struct ResumeState {
+    pub target: str
+    pub seed_origin: str
+    pub mode: str
+    pub pages: Vec<PageRecord>
+    pub edges: Vec<EdgeRecord>
+    pub hreflangs: Vec<HreflangRecord>
+    pub custom_matches: Vec<CustomMatchRecord>
+    pub redirects: Vec<RedirectRecord>
+    pub sitemaps: Vec<SitemapRecord>
+    pub js_diffs: Vec<JsDiffRecord>
+    pub page_vitals: Vec<LabVitalsRecord> = []
+    pub frontier_queue: Vec<FrontierQueueRecord>
+}
+
+/// Safely finalize a linear `bsqlite.Statement`, releasing orphaned handles on owner mismatch.
+pub fn finish_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(e) => fail e,
+        .WrongOwner(orphan) => {
+            bsqlite.internal.release_statement(move orphan)
+            fail bsqlite.Error.Usage
+        },
+    }
+}
+
+priv fn ov_text(s: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(s))
+}
+
+priv fn ov_opt_text(o: Option<str>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(s) => .Text(std.bytes.of_str(s)),
+        .None => .Null,
+    }
+}
+
+priv fn ov_opt_int(o: Option<i64>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(v) => .Int(v),
+        .None => .Null,
+    }
+}
+
+priv fn ov_bool(b: bool) -> bsqlite.OwnedVal {
+    .Int(if b { 1 } else { 0 })
+}
+
+priv fn cell_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
+    if idx >= row.vals.len() { return 0 }
+    match row.vals[idx] {
+        .Int(v) => v,
+        .Real(f) => f.to_i64(),
+        _ => 0,
+    }
+}
+
+priv fn cell_opt_i64(row: bsqlite.OutRow, idx: u64) -> Option<i64> {
+    if idx >= row.vals.len() { return .None }
+    match row.vals[idx] {
+        .Int(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn cell_str(row: bsqlite.OutRow, idx: u64) -> str {
+    if idx >= row.vals.len() { return "" }
+    match row.vals[idx] {
+        .Text(bs) => std.text.from_utf8_slice(bs.view_of()) ?? "",
+        .Int(v) => "$v",
+        .Real(f) => "$f",
+        _ => "",
+    }
+}
+
+priv fn cell_opt_str(row: bsqlite.OutRow, idx: u64) -> Option<str> {
+    if idx >= row.vals.len() { return .None }
+    match row.vals[idx] {
+        .Text(bs) => .Some(std.text.from_utf8_slice(bs.view_of()) ?? ""),
+        .Null => .None,
+        .Int(v) => .Some("$v"),
+        _ => .None,
+    }
+}
+
+priv fn put_meta(mut db: bsqlite.Database, key: str, val: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO crawl_meta (key, value) VALUES (?, ?);",
+        [ov_text(key), ov_text(val)]
+    )?
+}
+
+/// Read a single key from `crawl_meta`.
+pub fn read_meta(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT value FROM crawl_meta WHERE key = ?;", [ov_text(key)])?
+    if rs.is_empty() { return .None }
+    .Some(cell_str(rs.rows[0], 0))
+}
+
+/// Create all SQLite tables in WAL mode.
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA journal_mode=WAL;")?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS crawl_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+    """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS pages (
+            id INTEGER PRIMARY KEY,
+            url TEXT NOT NULL UNIQUE,
+            final_url TEXT NOT NULL,
+            url_template TEXT NOT NULL DEFAULT '/',
+            status INTEGER NOT NULL,
+            fetch_error TEXT,
+            transport TEXT NOT NULL,
+            content_type TEXT,
+            html_bytes INTEGER NOT NULL,
+            fetch_ms INTEGER NOT NULL,
+            depth INTEGER NOT NULL,
+            in_sitemap INTEGER NOT NULL DEFAULT 0,
+            indexable INTEGER NOT NULL,
+            index_block_reason TEXT,
+            canonical TEXT,
+            canonical_mismatch INTEGER NOT NULL DEFAULT 0,
+            meta_robots TEXT,
+            x_robots_tag TEXT,
+            lang TEXT,
+            title TEXT,
+            title_len INTEGER,
+            description TEXT,
+            desc_len INTEGER,
+            og_title TEXT,
+            og_image TEXT,
+            twitter_card TEXT,
+            rel_next TEXT,
+            rel_prev TEXT,
+            h1_count INTEGER NOT NULL DEFAULT 0,
+            h1_json TEXT,
+            h2_json TEXT,
+            heading_skipped INTEGER NOT NULL DEFAULT 0,
+            word_count INTEGER NOT NULL DEFAULT 0,
+            text_ratio_bps INTEGER NOT NULL DEFAULT 0,
+            readability_bps INTEGER NOT NULL DEFAULT 0,
+            tokens_est INTEGER NOT NULL DEFAULT 0,
+            tables_count INTEGER NOT NULL DEFAULT 0,
+            lists_count INTEGER NOT NULL DEFAULT 0,
+            code_blocks INTEGER NOT NULL DEFAULT 0,
+            blockquotes_count INTEGER NOT NULL DEFAULT 0,
+            has_time_tag INTEGER NOT NULL DEFAULT 0,
+            img_count INTEGER NOT NULL DEFAULT 0,
+            img_missing_alt INTEGER NOT NULL DEFAULT 0,
+            img_missing_dims INTEGER NOT NULL DEFAULT 0,
+            mixed_content_count INTEGER NOT NULL DEFAULT 0,
+            form_count INTEGER NOT NULL DEFAULT 0,
+            has_schema INTEGER NOT NULL DEFAULT 0,
+            schema_types_json TEXT,
+            schema_warnings_json TEXT,
+            schema_error_count INTEGER NOT NULL DEFAULT 0,
+            hsts TEXT,
+            csp TEXT,
+            xcto TEXT,
+            xfo TEXT,
+            referrer_policy TEXT,
+            cache_control TEXT,
+            ai_blocked_bots TEXT,
+            exact_text_hash INTEGER,
+            simhash64 INTEGER,
+            inbound_count INTEGER NOT NULL DEFAULT 0,
+            outbound_count INTEGER NOT NULL DEFAULT 0
+        );
+    """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS edges (
+            src_id INTEGER NOT NULL,
+            dst_url TEXT NOT NULL,
+            dst_id INTEGER,
+            direction TEXT NOT NULL,
+            link_type TEXT NOT NULL,
+            rel TEXT,
+            anchor_text TEXT
+        );
+    """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS hreflangs (
+            src_id INTEGER NOT NULL,
+            lang TEXT NOT NULL,
+            dst_url TEXT NOT NULL
+        );
+    """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS custom_matches (
+            page_id INTEGER NOT NULL,
+            url TEXT NOT NULL,
+            rule_name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            matched INTEGER NOT NULL,
+            value TEXT NOT NULL
+        );
+    """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS redirects (
+            src_url TEXT NOT NULL,
+            hop_index INTEGER NOT NULL,
+            hop_url TEXT NOT NULL,
+            status INTEGER NOT NULL,
+            location TEXT
+        );
+    """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS sitemaps (
+            url TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            status INTEGER,
+            entry_count INTEGER NOT NULL DEFAULT 0,
+            error TEXT
+        );
+    """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS ai_bots (
+            bot_name TEXT PRIMARY KEY,
+            allowed_root INTEGER NOT NULL,
+            disallow_rules INTEGER NOT NULL,
+            crawl_delay_ms INTEGER
+        );
+    """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS js_diffs (
+            page_id INTEGER PRIMARY KEY,
+            ssr_word_count INTEGER NOT NULL,
+            csr_word_count INTEGER NOT NULL,
+            ssr_links INTEGER NOT NULL,
+            csr_links INTEGER NOT NULL,
+            title_changed INTEGER NOT NULL,
+            canonical_changed INTEGER NOT NULL,
+            schema_added_by_js INTEGER NOT NULL
+        );
+    """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS llms_links (
+            section TEXT NOT NULL,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            status INTEGER NOT NULL
+        );
+    """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS frontier_queue (
+            url TEXT PRIMARY KEY,
+            depth INTEGER NOT NULL,
+            in_sitemap INTEGER NOT NULL
+        );
+    """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS issues (
+            id INTEGER PRIMARY KEY,
+            code TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            page_id INTEGER,
+            url TEXT,
+            detail_json TEXT
+        );
+    """)?
+    ensure_enrichment_tables(mut db)?
+}
+
+/// Ensure additive enrichment/vitals tables (`page_vitals`, `page_enrichments`) and indexes exist.
+pub fn ensure_enrichment_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS page_vitals (
+            page_id INTEGER PRIMARY KEY,
+            fcp_ms INTEGER,
+            lcp_ms INTEGER,
+            ttfb_ms INTEGER,
+            tbt_ms INTEGER NOT NULL DEFAULT 0,
+            long_task_count INTEGER NOT NULL DEFAULT 0,
+            layout_ms INTEGER NOT NULL DEFAULT 0,
+            script_ms INTEGER NOT NULL DEFAULT 0,
+            render_total_ms INTEGER NOT NULL DEFAULT 0
+        );
+    """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS page_enrichments (
+            page_id INTEGER PRIMARY KEY,
+            url TEXT NOT NULL,
+            psi_strategy TEXT,
+            psi_perf_score INTEGER,
+            psi_seo_score INTEGER,
+            psi_a11y_score INTEGER,
+            psi_bp_score INTEGER,
+            crux_lcp_ms INTEGER,
+            crux_inp_ms INTEGER,
+            crux_cls_x1000 INTEGER,
+            lab_lcp_ms INTEGER,
+            lab_fcp_ms INTEGER,
+            lab_tbt_ms INTEGER,
+            lab_cls_x1000 INTEGER,
+            gsc_clicks INTEGER,
+            gsc_impressions INTEGER,
+            gsc_ctr_bp INTEGER,
+            gsc_position_x100 INTEGER,
+            ga4_sessions INTEGER,
+            ga4_views INTEGER,
+            ga4_conversions INTEGER,
+            ga4_bounce_bp INTEGER,
+            ahrefs_url_rating INTEGER,
+            ahrefs_ref_domains INTEGER,
+            ahrefs_backlinks INTEGER,
+            ahrefs_org_traffic INTEGER,
+            sources_csv TEXT NOT NULL DEFAULT '',
+            updated_at_ns INTEGER NOT NULL DEFAULT 0
+        );
+    """)?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_pages_final_url ON pages(final_url);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_pages_title ON pages(title);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_pages_desc ON pages(description);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_pages_exact_hash ON pages(exact_text_hash);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_edges_src_dir ON edges(src_id, direction);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_edges_dst_url ON edges(dst_url);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_edges_dst_id ON edges(dst_id);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_issues_code_sev ON issues(code, severity);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_frontier_depth ON frontier_queue(depth);")?
+}

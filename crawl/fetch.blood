@@ -1,0 +1,517 @@
+/// Hop-by-hop HTTP fetcher with `pkg/schedule` exponential retry driver (honoring `Retry-After`),
+/// redirect loop detection, security header capture, and [[Browser]] effect handoff.
+namespace bleedingfrog
+
+priv struct LandedFetch {
+    orig_url: str
+    final_url: str
+    status: i64
+    content_type: Option<str>
+    x_robots_tag: Option<str>
+    hsts: Option<str>
+    csp: Option<str>
+    xcto: Option<str>
+    xfo: Option<str>
+    referrer_policy: Option<str>
+    cache_control: Option<str>
+    body: Vec<u8>
+    fetch_ms: i64
+    transport: str
+    fetch_error: Option<str>
+    redirects: Vec<RedirectRecord>
+    vitals: Option<LabVitals> = .None
+}
+
+priv fn format_client_error(err: http.ClientError) -> str {
+    match err {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { detail } => "invalid_url:$detail",
+            .InvalidHeader { .. } => "invalid_header",
+            .Insecure => "insecure_http_blocked",
+            .PrivateAddress { addr, .. } => "private_address_blocked:$addr",
+            .Downgrade { target } => "https_downgrade_blocked:$target",
+            .BadRedirect { detail } => "bad_redirect:$detail",
+            .TooManyRedirects { max } => "too_many_redirects:$max",
+            .Connect { detail } => "connect:$detail",
+            .Dns { detail, .. } => "dns:$detail",
+            .Tls { kind: tk, detail } => "tls:${std.text.show(tk)}:$detail",
+            .Timeout { phase } => "timeout:${std.text.show(phase)}",
+            .Cancelled => "cancelled",
+            .Transport { detail } => "transport:$detail",
+            .BodyRead { detail } => "body_read:$detail",
+        },
+        .Response { status, kind, .. } => match kind {
+            .Status => "http_status:$status",
+            .BodyTooLarge { seen, max } => "body_too_large:${seen}/${max}",
+            .Decode { detail } => "decode:$detail",
+            .Malformed { detail } => "malformed:$detail",
+        },
+    }
+}
+
+priv fn is_tls_handshake_error(err: http.ClientError) -> bool {
+    match err {
+        .Request { kind: .Tls { .. }, .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_transient_client_error(err: http.ClientError) -> bool {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. } => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn is_transient_status(status: u16) -> bool {
+    status == 429 || status == 502 || status == 503 || status == 504
+}
+
+priv fn is_redirect_status(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// Returns `true` when `content_type` represents HTML/XHTML (or is absent).
+pub fn is_html_content_type(content_type: Option<str>) -> bool {
+    match content_type {
+        .Some(raw) => {
+            let lo = ascii_lower(raw)
+            lo.contains("text/html") || lo.contains("application/xhtml+xml")
+        },
+        .None => true,
+    }
+}
+
+priv fn robots_has_directive_token(raw: str, target: str) -> bool {
+    let lo = ascii_lower(raw)
+    for part in lo.split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        // Strip optional `botname:` prefix (e.g. `googlebot: noindex`) while NOT stripping
+        // parameter directives like `max-image-preview:none` or `max-snippet:0`.
+        let effective = match try p.find(":") {
+            .Ok(col) => {
+                let lhs = p[0..col].trim()
+                if lhs.starts_with("max-") || lhs == "unavailable_after" {
+                    p
+                } else {
+                    p[(col + 1)..p.len()].trim()
+                }
+            },
+            .Err(_) => p,
+        }
+        for tok in effective.split(" ") {
+            let t = tok.trim()
+            if t == target { return true }
+        }
+    }
+    false
+}
+
+/// Returns `true` when a `robots` meta tag or `X-Robots-Tag` header specifies `noindex` or `none`
+/// as an actual directive token (ignoring parameter values like `max-image-preview:none`).
+pub fn has_noindex_directive(raw: Option<str>) -> bool {
+    match raw {
+        .Some(s) => robots_has_directive_token(s, "noindex") || robots_has_directive_token(s, "none"),
+        .None => false,
+    }
+}
+
+/// Returns `true` when a `robots` meta tag or `X-Robots-Tag` header specifies `nofollow` or `none`
+/// as an actual directive token (ignoring parameter values like `max-image-preview:none`).
+pub fn has_nofollow_directive(raw: Option<str>) -> bool {
+    match raw {
+        .Some(s) => robots_has_directive_token(s, "nofollow") || robots_has_directive_token(s, "none"),
+        .None => false,
+    }
+}
+
+priv fn parse_retry_after_ns(raw: Option<str>) -> Option<u64> {
+    match raw {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { return .None }
+            let secs = std.num.parse_u64(trimmed) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .Some(10 * schedule.SEC)
+            }
+            let ns = secs * schedule.SEC
+            .Some(if ns > 10 * schedule.SEC { 10 * schedule.SEC } else { ns })
+        },
+        .None => .None,
+    }
+}
+
+/// Build a zero-allocation `pkg/schedule` retry driver capped at 4s (or 10s when `Retry-After` hints).
+priv fn build_retry_driver(config: CrawlConfig, start_ns: u64) -> schedule.Driver {
+    if config.max_retries == 0 {
+        return schedule.never().start_at(start_ns)
+    }
+    let base_ns = if config.delay_ms == 0 { 40 * schedule.MS } else { 250 * schedule.MS }
+    let sched = try {
+        schedule.exponential(base_ns).capped(4 * schedule.SEC)?.with_recurs(config.max_retries)?
+    } catch {
+        schedule.Error { .. } => schedule.never()
+    }
+    sched.start_at(start_ns)
+}
+
+priv fn build_browser_options(
+    config: CrawlConfig,
+    target_url: str,
+    auth_origin: Option<str>,
+    run_js: bool,
+    collect_vitals: bool,
+) -> BrowserRenderOptions {
+    let np: Option<str> = if config.no_proxy.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(config.no_proxy, ","))
+    }
+    BrowserRenderOptions {
+        run_js,
+        collect_vitals,
+        wait_until: config.wait_until.clone(),
+        wait_selector: config.wait_selector.clone(),
+        timeout_ms: config.timeout_ms,
+        user_agent: config.user_agent.clone(),
+        headers: build_effective_headers_for_url(config, target_url, auth_origin),
+        cookies: if is_same_auth_origin(target_url, auth_origin) { config.cookies.clone() } else { [] },
+        cookie_file: config.cookie_file.clone(),
+        proxy: config.proxy_url.clone(),
+        no_proxy: np,
+        allow_http: config.allow_http,
+        allow_private_ips: config.allow_private_ips,
+        auth_origin: auth_origin.clone(),
+    }
+}
+
+priv fn make_get_request(url: str, config: CrawlConfig, auth_origin: Option<str>) -> http.ClientRequest {
+    let timeout = http.ClientTimeout {
+        connect_ms: if config.timeout_ms < 8_000 { config.timeout_ms } else { 8_000 },
+        headers_ms: config.timeout_ms,
+        idle_ms: config.timeout_ms,
+        total_ms: config.timeout_ms,
+    }
+    let req = http.ClientRequest.get(url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(config.max_bytes)
+    for (hn, hv) in build_effective_headers_for_url(config, url, auth_origin) {
+        let next_req: Option<http.ClientRequest> = try req.clone().with_header(hn, hv)
+        if next_req is .Some(updated) {
+            req = updated
+        }
+    }
+    req
+}
+
+priv fn make_head_request(url: str, config: CrawlConfig, auth_origin: Option<str>) -> http.ClientRequest {
+    let timeout = http.ClientTimeout {
+        connect_ms: 5_000,
+        headers_ms: 8_000,
+        idle_ms: 5_000,
+        total_ms: 10_000,
+    }
+    let req = http.ClientRequest.head(url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(65_536)
+    for (hn, hv) in build_effective_headers_for_url(config, url, auth_origin) {
+        let next_req: Option<http.ClientRequest> = try req.clone().with_header(hn, hv)
+        if next_req is .Some(updated) {
+            req = updated
+        }
+    }
+    req
+}
+
+priv fn fetch_error_landed(
+    orig_url: str,
+    final_url: str,
+    status: i64,
+    fetch_ms: i64,
+    transport: Transport,
+    error: str,
+    move redirects: Vec<RedirectRecord>,
+) -> LandedFetch {
+    LandedFetch {
+        orig_url: orig_url.clone(),
+        final_url: final_url.clone(),
+        status,
+        content_type: .None,
+        x_robots_tag: .None,
+        hsts: .None,
+        csp: .None,
+        xcto: .None,
+        xfo: .None,
+        referrer_policy: .None,
+        cache_control: .None,
+        body: [],
+        fetch_ms,
+        transport: transport.as_str(),
+        fetch_error: .Some(error.clone()),
+        redirects,
+    }
+}
+
+priv fn browser_result_to_landed(
+    orig_url: str,
+    final_url: str,
+    br: BrowserFetchResult,
+    move redirects: Vec<RedirectRecord>,
+) -> LandedFetch {
+    if br.ok {
+        return LandedFetch {
+            orig_url: orig_url.clone(),
+            final_url: final_url.clone(),
+            status: 200,
+            content_type: .Some("text/html; charset=utf-8"),
+            x_robots_tag: .None,
+            hsts: .None,
+            csp: .None,
+            xcto: .None,
+            xfo: .None,
+            referrer_policy: .None,
+            cache_control: .None,
+            body: std.bytes.of_str(br.html),
+            fetch_ms: br.fetch_ms.to_i64(),
+            transport: Transport.BloodBrowser.as_str(),
+            fetch_error: .None,
+            redirects,
+            vitals: br.vitals.clone(),
+        }
+    }
+    fetch_error_landed(
+        orig_url,
+        final_url,
+        0,
+        br.fetch_ms.to_i64(),
+        .BloodBrowser,
+        br.error ?? "browser render failed",
+        move redirects,
+    )
+}
+
+priv fn fetch_aux_url(
+    url: str,
+    config: CrawlConfig,
+    auth_origin: Option<str>,
+) -> (i64, Vec<u8>, Option<str>) needs { http.Client, Browser, std.sys.Dns } {
+    if config.proxy_url is .Some(raw_px) {
+        if !host_matches_no_proxy(url_host(url), config.no_proxy.view_of()) {
+            if check_url_network_policy(url, NetworkPolicy { allow_http: config.allow_http, allow_private_ips: config.allow_private_ips }) is .Some(reason) {
+                return (0, [], .Some(reason))
+            }
+            if Browser.is_available() {
+                let br = Browser.render(url, build_browser_options(config, url, auth_origin, false, false))
+                if br.ok {
+                    return (200, std.bytes.of_str(br.html), .None)
+                }
+                return (0, [], br.error)
+            }
+            return (0, [], .Some("proxy_requires_browser:${redact_url_userinfo(raw_px)}"))
+        }
+    }
+
+    let cur = url.clone()
+    let hops: u64 = 0
+    loop {
+        let req = make_get_request(cur, config, auth_origin)
+        match try http.Client.execute(req) {
+            .Ok(resp) => {
+                if is_redirect_status(resp.status) && hops < 5 {
+                    if resp.header("location") is .Some(loc) {
+                        if resolve_and_normalize(cur, loc, .None) is .Some(next_url) {
+                            if cur.starts_with("https://") && next_url.starts_with("http://") {
+                                return (0, [], .Some("https_downgrade_blocked:$next_url"))
+                            }
+                            cur = next_url
+                            hops += 1
+                            continue
+                        }
+                    }
+                }
+                let body: Vec<u8> = []
+                body.push_bytes(resp.bytes())
+                return (resp.status.to_i64(), body, .None)
+            },
+            .Err(err) => {
+                if config.browser_fallback && is_tls_handshake_error(err) && Browser.is_available() {
+                    if check_url_network_policy(cur, NetworkPolicy { allow_http: config.allow_http, allow_private_ips: config.allow_private_ips }) is .Some(reason) {
+                        return (0, [], .Some(reason))
+                    }
+                    let br = Browser.render(cur, build_browser_options(config, cur, auth_origin, false, false))
+                    if br.ok {
+                        return (200, std.bytes.of_str(br.html), .None)
+                    }
+                }
+                return (0, [], .Some(format_client_error(err)))
+            },
+        }
+    }
+}
+
+/// Fetch one URL with `pkg/schedule`-driven retries, hop-by-hop redirect tracing, loop detection,
+/// origin-scoped auth headers, HTTPS-downgrade refusal, SSRF pre-flight checks, proxy enforcement,
+/// security header capture, and automatic [[Browser]] TLS 1.2 fallback.
+priv fn fetch_one_landed(
+    orig_url: str,
+    config: CrawlConfig,
+    auth_origin: Option<str>,
+) -> LandedFetch needs { http.Client, Browser, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } {
+    let start_ns = std.sys.Clock.now()
+
+    if config.use_js {
+        if check_url_network_policy(orig_url, NetworkPolicy { allow_http: config.allow_http, allow_private_ips: config.allow_private_ips }) is .Some(reason) {
+            return fetch_error_landed(orig_url, orig_url, 0, 0, .BloodBrowser, reason, [])
+        }
+        let br = Browser.render(orig_url, build_browser_options(config, orig_url, auth_origin, true, config.collect_vitals))
+        return browser_result_to_landed(orig_url, orig_url, br, [])
+    }
+
+    if config.proxy_url is .Some(raw_px) {
+        if !host_matches_no_proxy(url_host(orig_url), config.no_proxy.view_of()) {
+            match parse_proxy_spec(raw_px) {
+                .Some(px) => {
+                    if px.scheme == "http" && orig_url.starts_with("http://") && config.allow_http {
+                        return fetch_via_http_proxy_direct(orig_url, orig_url, config, px, auth_origin, start_ns, [])
+                    }
+                    if check_url_network_policy(orig_url, NetworkPolicy { allow_http: config.allow_http, allow_private_ips: config.allow_private_ips }) is .Some(reason) {
+                        let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000).to_i64()
+                        return fetch_error_landed(orig_url, orig_url, 0, elapsed, .HttpProxy, reason, [])
+                    }
+                    if Browser.is_available() {
+                        let br = Browser.render(orig_url, build_browser_options(config, orig_url, auth_origin, false, config.collect_vitals))
+                        return browser_result_to_landed(orig_url, orig_url, br, [])
+                    }
+                    let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000).to_i64()
+                    return fetch_error_landed(
+                        orig_url,
+                        orig_url,
+                        0,
+                        elapsed,
+                        .HttpProxy,
+                        "proxy_requires_browser:${px.scheme}://${px.host}:${px.port}",
+                        [],
+                    )
+                },
+                .None => {
+                    let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000).to_i64()
+                    return fetch_error_landed(orig_url, orig_url, 0, elapsed, .HttpProxy, "invalid_proxy:${redact_url_userinfo(raw_px)}", [])
+                },
+            }
+        }
+    }
+
+    let cur = orig_url.clone()
+    let seen_hops: Vec<str> = [orig_url.clone()]
+    let redirects: Vec<RedirectRecord> = []
+    let hop: u64 = 0
+    let retry_drv = build_retry_driver(config, start_ns)
+
+    while hop <= config.max_redirects {
+        let req = make_get_request(cur, config, auth_origin)
+        match try http.Client.execute(req) {
+            .Ok(resp) => {
+                if is_transient_status(resp.status) {
+                    let hint_ns = parse_retry_after_ns(resp.header("retry-after"))
+                    let now_ns = std.sys.Clock.now()
+                    match retry_drv.step(now_ns, 0, hint_ns) {
+                        .Continue { delay_ns, .. } => {
+                            let sleep_ns = match hint_ns {
+                                .Some(h) => h,
+                                .None => delay_ns,
+                            }
+                            if sleep_ns > 0 {
+                                std.sys.Clock.sleep(std.time.nanos(sleep_ns))
+                            }
+                            continue
+                        },
+                        .Done => (),
+                    }
+                }
+                if is_redirect_status(resp.status) {
+                    let loc_opt = resp.header("location")
+                    redirects.push(RedirectRecord {
+                        src_url: orig_url.clone(),
+                        hop_index: hop.to_i64(),
+                        hop_url: cur.clone(),
+                        status: resp.status.to_i64(),
+                        location: loc_opt.clone(),
+                    })
+                    let elapsed_ms = ((std.sys.Clock.now() - start_ns) / 1_000_000).to_i64()
+                    if hop == config.max_redirects {
+                        return fetch_error_landed(orig_url, cur, resp.status.to_i64(), elapsed_ms, .Http, "too_many_redirects:${config.max_redirects}", move redirects)
+                    }
+                    if loc_opt is .Some(loc) {
+                        match resolve_and_normalize(cur, loc, config.strip_query) {
+                            .Some(next_url) => {
+                                if cur.starts_with("https://") && next_url.starts_with("http://") {
+                                    return fetch_error_landed(orig_url, next_url, resp.status.to_i64(), elapsed_ms, .Http, "https_downgrade_blocked:$next_url", move redirects)
+                                }
+                                if seen_hops.contains(next_url) {
+                                    return fetch_error_landed(orig_url, next_url, resp.status.to_i64(), elapsed_ms, .Http, "redirect_loop", move redirects)
+                                }
+                                seen_hops.push(next_url.clone())
+                                cur = next_url
+                                hop += 1
+                                continue
+                            },
+                            .None => return fetch_error_landed(orig_url, cur, resp.status.to_i64(), elapsed_ms, .Http, "invalid_redirect_location", move redirects),
+                        }
+                    }
+                    return fetch_error_landed(orig_url, cur, resp.status.to_i64(), elapsed_ms, .Http, "redirect_missing_location", move redirects)
+                }
+
+                let body: Vec<u8> = []
+                body.push_bytes(resp.bytes())
+                return LandedFetch {
+                    orig_url: orig_url.clone(),
+                    final_url: cur,
+                    status: resp.status.to_i64(),
+                    content_type: resp.header("content-type"),
+                    x_robots_tag: resp.header("x-robots-tag"),
+                    hsts: resp.header("strict-transport-security"),
+                    csp: resp.header("content-security-policy"),
+                    xcto: resp.header("x-content-type-options"),
+                    xfo: resp.header("x-frame-options"),
+                    referrer_policy: resp.header("referrer-policy"),
+                    cache_control: resp.header("cache-control"),
+                    body,
+                    fetch_ms: ((std.sys.Clock.now() - start_ns) / 1_000_000).to_i64(),
+                    transport: Transport.Http.as_str(),
+                    fetch_error: .None,
+                    redirects,
+                }
+            },
+            .Err(err) => {
+                if is_transient_client_error(err) {
+                    let now_ns = std.sys.Clock.now()
+                    if retry_drv.step(now_ns, 0, .None) is .Continue { delay_ns, .. } {
+                        if delay_ns > 0 {
+                            std.sys.Clock.sleep(std.time.nanos(delay_ns))
+                        }
+                        continue
+                    }
+                }
+                if config.browser_fallback && is_tls_handshake_error(err) && Browser.is_available() {
+                    if check_url_network_policy(cur, NetworkPolicy { allow_http: config.allow_http, allow_private_ips: config.allow_private_ips }) is .Some(reason) {
+                        let elapsed_ms = ((std.sys.Clock.now() - start_ns) / 1_000_000).to_i64()
+                        return fetch_error_landed(orig_url, cur, 0, elapsed_ms, .BloodBrowser, reason, move redirects)
+                    }
+                    let br = Browser.render(cur, build_browser_options(config, cur, auth_origin, false, false))
+                    if br.ok {
+                        return browser_result_to_landed(orig_url, cur, br, move redirects)
+                    }
+                }
+                let elapsed_ms = ((std.sys.Clock.now() - start_ns) / 1_000_000).to_i64()
+                return fetch_error_landed(orig_url, cur, 0, elapsed_ms, .Http, format_client_error(err), move redirects)
+            },
+        }
+    }
+
+    let elapsed_ms = ((std.sys.Clock.now() - start_ns) / 1_000_000).to_i64()
+    fetch_error_landed(orig_url, cur, 0, elapsed_ms, .Http, "too_many_redirects:${config.max_redirects}", move redirects)
+}

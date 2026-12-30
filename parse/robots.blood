@@ -1,0 +1,358 @@
+/// RFC 9309 robots.txt parser, AI-bot access evaluator, and llmstxt.org (`llms.txt`) parser/validator.
+namespace bleedingfrog
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RobotsRule {
+    pub allow: bool
+    pub pattern: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RobotsGroup {
+    pub agents: Vec<str>
+    pub rules: Vec<RobotsRule>
+    pub crawl_delay_ms: Option<u64>
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RobotsDoc {
+    pub groups: Vec<RobotsGroup>
+    pub sitemaps: Vec<str>
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AiBotStatus {
+    pub bot_name: str
+    pub allowed_root: bool
+    pub disallow_rules: u64
+    pub crawl_delay_ms: Option<u64>
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct LlmsTxtLink {
+    pub section: str
+    pub title: str
+    pub url: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ParsedLlmsTxt {
+    pub title: Option<str>
+    pub summary: Option<str>
+    pub section_count: u64
+    pub links: Vec<LlmsTxtLink>
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn strip_robots_comment(line: str) -> str {
+    let end = line.find("#") catch { std.NotFound {} => line.len() }
+    line[0..end].trim()
+}
+
+priv fn parse_delay_ms(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let f = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
+    if f < 0.0 || f > 600.0 { return .None }
+    .Some((f * 1000.0).to_u64())
+}
+
+priv const MAX_ROBOTS_BYTES: u64 = 524_288
+priv const MAX_ROBOTS_GROUPS: u64 = 256
+priv const MAX_ROBOTS_RULES_PER_GROUP: u64 = 2_048
+priv const MAX_ROBOTS_PATTERN_BYTES: u64 = 512
+priv const MAX_ROBOTS_SITEMAPS: u64 = 64
+
+pub fn parse_robots(raw_body: str) -> RobotsDoc {
+    let capped_raw = if raw_body.len() > MAX_ROBOTS_BYTES {
+        raw_body[0..raw_body.floor_char_boundary(MAX_ROBOTS_BYTES)].clone()
+    } else {
+        raw_body.clone()
+    }
+    let body = if capped_raw.len() >= 3 && capped_raw.byte(0) == 0xef && capped_raw.byte(1) == 0xbb && capped_raw.byte(2) == 0xbf {
+        capped_raw[3..capped_raw.len()].clone()
+    } else {
+        capped_raw
+    }
+    let groups: Vec<RobotsGroup> = []
+    let sitemaps: Vec<str> = []
+    let cur_agents: Vec<str> = []
+    let cur_rules: Vec<RobotsRule> = []
+    let cur_delay: Option<u64> = .None
+    let saw_rule = false
+
+    let lines = body.lines()
+    for raw_line in lines {
+        let line = strip_robots_comment(raw_line)
+        if line.is_empty() { continue }
+        let colon = line.find(":") catch { std.NotFound {} => continue }
+        let key = ascii_lower(line[0..colon].trim())
+        let val = line[(colon + 1)..line.len()].trim()
+
+        if key == "user-agent" {
+            if val.is_empty() { continue }
+            if saw_rule && !cur_agents.is_empty() {
+                if groups.len() < MAX_ROBOTS_GROUPS {
+                    groups.push(RobotsGroup {
+                        agents: std.mem.take(mut cur_agents),
+                        rules: std.mem.take(mut cur_rules),
+                        crawl_delay_ms: cur_delay,
+                    })
+                } else {
+                    cur_agents.clear()
+                    cur_rules.clear()
+                }
+                cur_delay = .None
+                saw_rule = false
+            }
+            if cur_agents.len() < 64 {
+                cur_agents.push(ascii_lower(val))
+            }
+        } else if key == "disallow" {
+            saw_rule = true
+            if !val.is_empty() && val.len() <= MAX_ROBOTS_PATTERN_BYTES && cur_rules.len() < MAX_ROBOTS_RULES_PER_GROUP {
+                cur_rules.push(RobotsRule { allow: false, pattern: val })
+            }
+        } else if key == "allow" {
+            saw_rule = true
+            if !val.is_empty() && val.len() <= MAX_ROBOTS_PATTERN_BYTES && cur_rules.len() < MAX_ROBOTS_RULES_PER_GROUP {
+                cur_rules.push(RobotsRule { allow: true, pattern: val })
+            }
+        } else if key == "crawl-delay" {
+            saw_rule = true
+            if parse_delay_ms(val) is .Some(ms) {
+                cur_delay = .Some(ms)
+            }
+        } else if key == "sitemap" {
+            if !val.is_empty() && sitemaps.len() < MAX_ROBOTS_SITEMAPS && !sitemaps.contains(val) {
+                sitemaps.push(val)
+            }
+        }
+    }
+
+    if !cur_agents.is_empty() && groups.len() < MAX_ROBOTS_GROUPS {
+        groups.push(RobotsGroup {
+            agents: cur_agents,
+            rules: cur_rules,
+            crawl_delay_ms: cur_delay,
+        })
+    }
+
+    RobotsDoc { groups, sitemaps }
+}
+
+/// Glob-style prefix matching per RFC 9309 (`*` matches 0+ chars, trailing `$` anchors end).
+pub fn robots_pattern_matches(pattern: str, path: str) -> bool {
+    let plen = pattern.len()
+    let anchored = plen > 0 && pattern.byte(plen - 1) == '$'
+    let pat = if anchored { pattern[0..(plen - 1)] } else { pattern[0..plen] }
+    let pi: u64 = 0
+    let si: u64 = 0
+    let star_p: u64 = std.u64.MAX
+    let star_s: u64 = 0
+    let n = pat.len()
+    let m = path.len()
+
+    while pi < n {
+        if pat.byte(pi) == '*' {
+            star_p = pi
+            star_s = si
+            pi += 1
+        } else if si < m && pat.byte(pi) == path.byte(si) {
+            pi += 1
+            si += 1
+        } else if star_p != std.u64.MAX && star_s < m {
+            star_s += 1
+            si = star_s
+            pi = star_p + 1
+        } else {
+            return false
+        }
+    }
+    if anchored {
+        if si == m { return true }
+        while star_p != std.u64.MAX && star_s < m {
+            star_s += 1
+            si = star_s
+            pi = star_p + 1
+            while pi < n && si < m {
+                if pat.byte(pi) == '*' {
+                    star_p = pi
+                    star_s = si
+                    pi += 1
+                } else if pat.byte(pi) == path.byte(si) {
+                    pi += 1
+                    si += 1
+                } else {
+                    break
+                }
+            }
+            while pi < n && pat.byte(pi) == '*' { pi += 1 }
+            if pi == n && si == m { return true }
+        }
+        false
+    } else {
+        true
+    }
+}
+
+priv fn select_robots_rules(doc: RobotsDoc, agent_token: str) -> (Vec<RobotsRule>, Option<u64>) {
+    let target = ascii_lower(agent_token)
+    let best_len: u64 = 0
+    let matched_exact = false
+    let rules: Vec<RobotsRule> = []
+    let delay: Option<u64> = .None
+
+    for g in doc.groups {
+        for ag in g.agents {
+            if ag != "*" && target.starts_with(ag) && ag.len() > best_len {
+                best_len = ag.len()
+                matched_exact = true
+            }
+        }
+    }
+
+    for g in doc.groups {
+        let applies = false
+        for ag in g.agents {
+            if matched_exact {
+                if ag != "*" && target.starts_with(ag) && ag.len() == best_len {
+                    applies = true
+                }
+            } else if ag == "*" {
+                applies = true
+            }
+        }
+        if applies {
+            for r in g.rules {
+                rules.push(r.clone())
+            }
+            if g.crawl_delay_ms is .Some(ms) {
+                delay = match delay {
+                    .Some(prev) => .Some(if ms > prev { ms } else { prev }),
+                    .None => .Some(ms),
+                }
+            }
+        }
+    }
+    (rules, delay)
+}
+
+pub fn robots_is_allowed(doc: RobotsDoc, agent_token: str, path_and_query: str) -> bool {
+    let (rules, _) = select_robots_rules(doc, agent_token)
+    let best_len: u64 = 0
+    let best_allow = true
+    let matched = false
+    for r in rules {
+        if robots_pattern_matches(r.pattern, path_and_query) {
+            let rlen = r.pattern.len()
+            if !matched || rlen > best_len || (rlen == best_len && r.allow) {
+                best_len = rlen
+                best_allow = r.allow
+                matched = true
+            }
+        }
+    }
+    best_allow
+}
+
+pub fn robots_crawl_delay_ms(doc: RobotsDoc, agent_token: str) -> Option<u64> {
+    let (_, delay) = select_robots_rules(doc, agent_token)
+    delay
+}
+
+pub fn ai_bot_names() -> Vec<str> {
+    [
+        "GPTBot",
+        "OAI-SearchBot",
+        "ClaudeBot",
+        "PerplexityBot",
+        "Google-Extended",
+        "CCBot",
+    ]
+}
+
+pub fn evaluate_ai_bots(doc: RobotsDoc) -> Vec<AiBotStatus> {
+    let out: Vec<AiBotStatus> = []
+    for bot in ai_bot_names() {
+        let (rules, delay) = select_robots_rules(doc, bot)
+        let disallows: u64 = 0
+        for r in rules {
+            if !r.allow { disallows += 1 }
+        }
+        let allowed_root = robots_is_allowed(doc, bot, "/")
+        out.push(AiBotStatus {
+            bot_name: bot.clone(),
+            allowed_root,
+            disallow_rules: disallows,
+            crawl_delay_ms: delay,
+        })
+    }
+    out
+}
+
+/// Parse an `llms.txt` document per llmstxt.org (H1 title, blockquote summary, H2 sections, markdown links).
+pub fn parse_llms_txt(raw: str) -> ParsedLlmsTxt {
+    let body = if raw.len() >= 3 && raw.byte(0) == 0xef && raw.byte(1) == 0xbb && raw.byte(2) == 0xbf {
+        raw[3..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    let title: Option<str> = .None
+    let summary: Option<str> = .None
+    let section_count: u64 = 0
+    let cur_section = "General"
+    let links: Vec<LlmsTxtLink> = []
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        if line.starts_with("# ") && title is .None {
+            let t = line[2..line.len()].trim()
+            if !t.is_empty() { title = .Some(t) }
+            continue
+        }
+        if line.starts_with("## ") {
+            section_count += 1
+            let sec = line[3..line.len()].trim()
+            if !sec.is_empty() { cur_section = sec }
+            continue
+        }
+        if line.starts_with("> ") && summary is .None {
+            let s = line[2..line.len()].trim()
+            if !s.is_empty() { summary = .Some(s) }
+            continue
+        }
+        // Extract markdown links `[title](url)` anywhere on the line
+        let pos: u64 = 0
+        while pos < line.len() && links.len() < 500 {
+            let lb = line.find_from("[", pos) catch { std.NotFound {} => break }
+            let rb = line.find_from("](", lb + 1) catch { std.NotFound {} => break }
+            let rp = line.find_from(")", rb + 2) catch { std.NotFound {} => break }
+            let ltitle = line[(lb + 1)..rb].trim()
+            let lurl = line[(rb + 2)..rp].trim()
+            if !lurl.is_empty() && (lurl.starts_with("http://") || lurl.starts_with("https://") || lurl.starts_with("/")) {
+                links.push(LlmsTxtLink {
+                    section: cur_section.clone(),
+                    title: ltitle,
+                    url: lurl,
+                })
+            }
+            pos = rp + 1
+        }
+    }
+
+    ParsedLlmsTxt { title, summary, section_count, links }
+}

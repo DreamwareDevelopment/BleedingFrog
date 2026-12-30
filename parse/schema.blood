@@ -1,0 +1,135 @@
+/// JSON-LD structured data extractor and Schema.org required-property validator.
+namespace bleedingfrog
+
+priv fn json_obj_has_nonempty(keys: buf<str>, values: buf<std.json.Value>, want: str) -> bool {
+    let n = keys.len()
+    for i in 0..n {
+        if keys[i] == want {
+            match values[i] {
+                .Null => return false,
+                .Str { value: s } => return !s.trim().is_empty(),
+                .List { items } => return items.len() > 0,
+                .Object { keys: ok, .. } => return ok.len() > 0,
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+priv fn push_unique_warning(mut warnings: Vec<str>, msg: str) {
+    if !warnings.contains(msg) && warnings.len() < 32 {
+        warnings.push(msg.clone())
+    }
+}
+
+priv fn validate_schema_object(
+    type_name: str,
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    mut warnings: Vec<str>,
+) {
+    if type_name == "Article" || type_name == "NewsArticle" || type_name == "BlogPosting" || type_name == "TechArticle" {
+        if !json_obj_has_nonempty(keys, values, "headline") {
+            push_unique_warning(mut warnings, "$type_name:missing_headline")
+        }
+        if !json_obj_has_nonempty(keys, values, "author") {
+            push_unique_warning(mut warnings, "$type_name:missing_author")
+        }
+        if !json_obj_has_nonempty(keys, values, "datePublished") {
+            push_unique_warning(mut warnings, "$type_name:missing_datePublished")
+        }
+    } else if type_name == "Organization" {
+        if !json_obj_has_nonempty(keys, values, "name") {
+            push_unique_warning(mut warnings, "Organization:missing_name")
+        }
+        if !json_obj_has_nonempty(keys, values, "url") {
+            push_unique_warning(mut warnings, "Organization:missing_url")
+        }
+    } else if type_name == "LocalBusiness" || type_name == "FinancialService" ||
+        type_name == "AccountingService" || type_name == "LegalService" ||
+        type_name == "MedicalBusiness" || type_name == "Dentist" || type_name == "Restaurant" {
+        if !json_obj_has_nonempty(keys, values, "name") {
+            push_unique_warning(mut warnings, "$type_name:missing_name")
+        }
+        let has_contact = json_obj_has_nonempty(keys, values, "address") ||
+            json_obj_has_nonempty(keys, values, "telephone")
+        if !has_contact {
+            push_unique_warning(mut warnings, "$type_name:missing_address_or_telephone")
+        }
+    } else if type_name == "Product" {
+        if !json_obj_has_nonempty(keys, values, "name") {
+            push_unique_warning(mut warnings, "Product:missing_name")
+        }
+        if !json_obj_has_nonempty(keys, values, "offers") {
+            push_unique_warning(mut warnings, "Product:missing_offers")
+        }
+    } else if type_name == "FAQPage" {
+        if !json_obj_has_nonempty(keys, values, "mainEntity") {
+            push_unique_warning(mut warnings, "FAQPage:missing_mainEntity")
+        }
+    } else if type_name == "BreadcrumbList" {
+        if !json_obj_has_nonempty(keys, values, "itemListElement") {
+            push_unique_warning(mut warnings, "BreadcrumbList:missing_itemListElement")
+        }
+    }
+}
+
+priv const MAX_JSONLD_DEPTH: u64 = 32
+
+priv fn collect_jsonld_types(v: std.json.Value, depth: u64, mut out: Vec<str>, mut warnings: Vec<str>) {
+    if depth > MAX_JSONLD_DEPTH { return }
+    match v {
+        .Object { keys, values } => {
+            let n = keys.len()
+            for i in 0..n {
+                let k = keys[i]
+                let val = values[i]
+                if k == "@type" {
+                    match val {
+                        .Str { value: s } => {
+                            if !s.is_empty() {
+                                if !out.contains(s) { out.push(s.clone()) }
+                                validate_schema_object(s, keys, values, mut warnings)
+                            }
+                        },
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                let it = items[j]
+                                if it is .Str { value: s } {
+                                    if !s.is_empty() {
+                                        if !out.contains(s) { out.push(s.clone()) }
+                                        validate_schema_object(s, keys, values, mut warnings)
+                                    }
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                } else if k == "@graph" {
+                    collect_jsonld_types(val, depth + 1, mut out, mut warnings)
+                } else if val is .Object { .. } || val is .List { .. } {
+                    collect_jsonld_types(val, depth + 1, mut out, mut warnings)
+                }
+            }
+        },
+        .List { items } => {
+            for j in 0..items.len() {
+                collect_jsonld_types(items[j], depth + 1, mut out, mut warnings)
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn extract_jsonld(raw: str, mut schema_types: Vec<str>, mut warnings: Vec<str>, mut err_count: u64) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return }
+    let parsed = std.json.decode<std.json.Value>(trimmed) catch {
+        std.json.Bad { .. } => {
+            err_count += 1
+            return
+        }
+    }
+    collect_jsonld_types(parsed, 0, mut schema_types, mut warnings)
+}

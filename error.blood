@@ -1,0 +1,55 @@
+/// Typed recoverable error definitions for `bleedingfrog`, following the Blood
+/// `Error` / `Error.Kind` companion convention.
+namespace bleedingfrog
+
+/// Broad category of a recoverable `bleedingfrog.Error`.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error.Kind {
+    /// Seed URL, flag value, or table selector is syntactically invalid.
+    InvalidInput
+    /// A user-supplied regex (`--include`, `--exclude`, `--grep`, `--extract`) failed to compile.
+    InvalidRegex
+    /// A user-supplied CSS selector (`--select`) failed to parse.
+    InvalidSelector
+    /// An export table name or format identifier is not in the supported whitelist.
+    UnknownTable
+    /// An internal synchronization invariant failed (for example, unwrapping a shared worker pool).
+    InternalState
+}
+
+/// Typed recoverable failure raised by `bleedingfrog` APIs.
+@derive(std.Eq, std.Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+}
+
+/// Construct a typed `Error` with an explicit category and human-readable message.
+pub fn Error.new(kind: Error.Kind, message: str) -> Error {
+    Error { kind, message: message.clone() }
+}
+
+/// Construct an `InvalidInput` error.
+pub fn Error.invalid_input(message: str) -> Error {
+    Error.new(.InvalidInput, message)
+}
+
+/// Construct an `InvalidRegex` error.
+pub fn Error.invalid_regex(message: str) -> Error {
+    Error.new(.InvalidRegex, message)
+}
+
+/// Construct an `InvalidSelector` error.
+pub fn Error.invalid_selector(message: str) -> Error {
+    Error.new(.InvalidSelector, message)
+}
+
+/// Construct an `UnknownTable` error.
+pub fn Error.unknown_table(table: str) -> Error {
+    Error.new(.UnknownTable, "unknown export table '$table'")
+}
+
+/// Construct an `InternalState` error.
+pub fn Error.internal(message: str) -> Error {
+    Error.new(.InternalState, message)
+}

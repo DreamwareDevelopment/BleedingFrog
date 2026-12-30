@@ -1,0 +1,526 @@
+/// Atomic SQLite 3 snapshot writer ([[save_crawl_snapshot]]) and `--resume` hydrator
+/// ([[load_resume_state]]) over `pkg/bsqlite`.
+namespace bleedingfrog
+
+/// Canonical 61-column projection for decoding [[PageRecord]] rows across snapshot & streaming resume.
+pub const PAGES_SELECT_COLS: str = "id, url, final_url, url_template, status, fetch_error, transport, content_type, html_bytes, fetch_ms, depth, in_sitemap, indexable, index_block_reason, canonical, canonical_mismatch, meta_robots, x_robots_tag, lang, title, title_len, description, desc_len, og_title, og_image, twitter_card, rel_next, rel_prev, h1_count, h1_json, h2_json, heading_skipped, word_count, text_ratio_bps, readability_bps, tokens_est, tables_count, lists_count, code_blocks, blockquotes_count, has_time_tag, img_count, img_missing_alt, img_missing_dims, mixed_content_count, form_count, has_schema, schema_types_json, schema_warnings_json, schema_error_count, hsts, csp, xcto, xfo, referrer_policy, cache_control, ai_blocked_bots, exact_text_hash, simhash64, inbound_count, outbound_count"
+
+/// Decode one SQLite `OutRow` queried via [[PAGES_SELECT_COLS]] into a [[PageRecord]].
+pub fn decode_page_row(r: bsqlite.OutRow) -> PageRecord {
+    PageRecord {
+        id: cell_i64(r, 0),
+        url: cell_str(r, 1),
+        final_url: cell_str(r, 2),
+        url_template: cell_str(r, 3),
+        status: cell_i64(r, 4),
+        fetch_error: cell_opt_str(r, 5),
+        transport: cell_str(r, 6),
+        content_type: cell_opt_str(r, 7),
+        html_bytes: cell_i64(r, 8),
+        fetch_ms: cell_i64(r, 9),
+        depth: cell_i64(r, 10),
+        in_sitemap: cell_i64(r, 11) == 1,
+        indexable: cell_i64(r, 12) == 1,
+        index_block_reason: cell_opt_str(r, 13),
+        canonical: cell_opt_str(r, 14),
+        canonical_mismatch: cell_i64(r, 15) == 1,
+        meta_robots: cell_opt_str(r, 16),
+        x_robots_tag: cell_opt_str(r, 17),
+        lang: cell_opt_str(r, 18),
+        title: cell_opt_str(r, 19),
+        title_len: cell_opt_i64(r, 20),
+        description: cell_opt_str(r, 21),
+        desc_len: cell_opt_i64(r, 22),
+        og_title: cell_opt_str(r, 23),
+        og_image: cell_opt_str(r, 24),
+        twitter_card: cell_opt_str(r, 25),
+        rel_next: cell_opt_str(r, 26),
+        rel_prev: cell_opt_str(r, 27),
+        h1_count: cell_i64(r, 28),
+        h1_json: cell_str(r, 29),
+        h2_json: cell_str(r, 30),
+        heading_skipped: cell_i64(r, 31) == 1,
+        word_count: cell_i64(r, 32),
+        text_ratio_bps: cell_i64(r, 33),
+        readability_bps: cell_i64(r, 34),
+        tokens_est: cell_i64(r, 35),
+        tables_count: cell_i64(r, 36),
+        lists_count: cell_i64(r, 37),
+        code_blocks: cell_i64(r, 38),
+        blockquotes_count: cell_i64(r, 39),
+        has_time_tag: cell_i64(r, 40) == 1,
+        img_count: cell_i64(r, 41),
+        img_missing_alt: cell_i64(r, 42),
+        img_missing_dims: cell_i64(r, 43),
+        mixed_content_count: cell_i64(r, 44),
+        form_count: cell_i64(r, 45),
+        has_schema: cell_i64(r, 46) == 1,
+        schema_types_json: cell_str(r, 47),
+        schema_warnings_json: cell_str(r, 48),
+        schema_error_count: cell_i64(r, 49),
+        hsts: cell_opt_str(r, 50),
+        csp: cell_opt_str(r, 51),
+        xcto: cell_opt_str(r, 52),
+        xfo: cell_opt_str(r, 53),
+        referrer_policy: cell_opt_str(r, 54),
+        cache_control: cell_opt_str(r, 55),
+        ai_blocked_bots: cell_str(r, 56),
+        exact_text_hash: cell_i64(r, 57),
+        simhash64: cell_i64(r, 58),
+        inbound_count: cell_i64(r, 59),
+        outbound_count: cell_i64(r, 60),
+    }
+}
+
+/// Load a saved crawl snapshot into memory so `--resume` can continue from `frontier_queue`.
+pub fn load_resume_state(db_path: str) -> ResumeState needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let target = read_meta(mut db, "target")? ?? ""
+    let seed_origin = read_meta(mut db, "seed_origin")? ?? ""
+    let mode = read_meta(mut db, "mode")? ?? CrawlMode.Spider.as_str()
+
+    let rs_p = db.query("SELECT ${PAGES_SELECT_COLS} FROM pages ORDER BY id ASC;")?
+    let pages = [decode_page_row(r) for r in rs_p.rows]
+
+    let rs_e = db.query("SELECT src_id, dst_url, dst_id, direction, link_type, rel, anchor_text FROM edges;")?
+    let edges: Vec<EdgeRecord> = []
+    for r in rs_e.rows {
+        edges.push(EdgeRecord {
+            src_id: cell_i64(r, 0),
+            dst_url: cell_str(r, 1),
+            dst_id: cell_opt_i64(r, 2),
+            direction: cell_str(r, 3),
+            link_type: cell_str(r, 4),
+            rel: cell_str(r, 5),
+            anchor_text: cell_str(r, 6),
+        })
+    }
+
+    let rs_h = db.query("SELECT src_id, lang, dst_url FROM hreflangs;")?
+    let hreflangs: Vec<HreflangRecord> = []
+    for r in rs_h.rows {
+        hreflangs.push(HreflangRecord {
+            src_id: cell_i64(r, 0),
+            lang: cell_str(r, 1),
+            dst_url: cell_str(r, 2),
+        })
+    }
+
+    let rs_c = db.query("SELECT page_id, url, rule_name, kind, matched, value FROM custom_matches;")?
+    let custom_matches: Vec<CustomMatchRecord> = []
+    for r in rs_c.rows {
+        custom_matches.push(CustomMatchRecord {
+            page_id: cell_i64(r, 0),
+            url: cell_str(r, 1),
+            rule_name: cell_str(r, 2),
+            kind: cell_str(r, 3),
+            matched: cell_i64(r, 4) == 1,
+            value: cell_str(r, 5),
+        })
+    }
+
+    let rs_r = db.query("SELECT src_url, hop_index, hop_url, status, location FROM redirects;")?
+    let redirects: Vec<RedirectRecord> = []
+    for r in rs_r.rows {
+        redirects.push(RedirectRecord {
+            src_url: cell_str(r, 0),
+            hop_index: cell_i64(r, 1),
+            hop_url: cell_str(r, 2),
+            status: cell_i64(r, 3),
+            location: cell_opt_str(r, 4),
+        })
+    }
+
+    let rs_s = db.query("SELECT url, kind, status, entry_count, error FROM sitemaps;")?
+    let sitemaps: Vec<SitemapRecord> = []
+    for r in rs_s.rows {
+        sitemaps.push(SitemapRecord {
+            url: cell_str(r, 0),
+            kind: cell_str(r, 1),
+            status: cell_i64(r, 2),
+            entry_count: cell_i64(r, 3),
+            error: cell_opt_str(r, 4),
+        })
+    }
+
+    let rs_j = db.query("SELECT page_id, ssr_word_count, csr_word_count, ssr_links, csr_links, title_changed, canonical_changed, schema_added_by_js FROM js_diffs;")?
+    let js_diffs: Vec<JsDiffRecord> = []
+    for r in rs_j.rows {
+        js_diffs.push(JsDiffRecord {
+            page_id: cell_i64(r, 0),
+            ssr_word_count: cell_i64(r, 1),
+            csr_word_count: cell_i64(r, 2),
+            ssr_links: cell_i64(r, 3),
+            csr_links: cell_i64(r, 4),
+            title_changed: cell_i64(r, 5) == 1,
+            canonical_changed: cell_i64(r, 6) == 1,
+            schema_added_by_js: cell_i64(r, 7) == 1,
+        })
+    }
+
+    let page_vitals: Vec<LabVitalsRecord> = []
+    if (try db.query("SELECT page_id, fcp_ms, lcp_ms, ttfb_ms, tbt_ms, long_task_count, layout_ms, script_ms, render_total_ms FROM page_vitals ORDER BY page_id ASC;")) is .Ok(rs_pv) {
+        for r in rs_pv.rows {
+            page_vitals.push(LabVitalsRecord {
+                page_id: cell_i64(r, 0),
+                fcp_ms: cell_opt_i64(r, 1),
+                lcp_ms: cell_opt_i64(r, 2),
+                ttfb_ms: cell_opt_i64(r, 3),
+                tbt_ms: cell_i64(r, 4),
+                long_task_count: cell_i64(r, 5),
+                layout_ms: cell_i64(r, 6),
+                script_ms: cell_i64(r, 7),
+                render_total_ms: cell_i64(r, 8),
+            })
+        }
+    }
+
+    let frontier_queue: Vec<FrontierQueueRecord> = []
+    if (try db.query("SELECT url, depth, in_sitemap FROM frontier_queue ORDER BY depth ASC;")) is .Ok(rs_fq) {
+        for r in rs_fq.rows {
+            frontier_queue.push(FrontierQueueRecord {
+                url: cell_str(r, 0),
+                depth: cell_i64(r, 1),
+                in_sitemap: cell_i64(r, 2) == 1,
+            })
+        }
+    }
+
+    ResumeState {
+        target,
+        seed_origin,
+        mode,
+        pages,
+        edges,
+        hreflangs,
+        custom_matches,
+        redirects,
+        sitemaps,
+        js_diffs,
+        page_vitals,
+        frontier_queue,
+    }
+}
+
+/// Shared prepared-statement batch inserters reused by both [[save_crawl_snapshot]] and [[flush_stream_batch]].
+priv fn insert_pages_batch(mut db: bsqlite.Database, pages: [PageRecord]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if pages.len == 0 { return }
+    let st_p = db.prepare(
+        "INSERT OR REPLACE INTO pages (id, url, final_url, url_template, status, fetch_error, transport, content_type, html_bytes, fetch_ms, depth, in_sitemap, indexable, index_block_reason, canonical, canonical_mismatch, meta_robots, x_robots_tag, lang, title, title_len, description, desc_len, og_title, og_image, twitter_card, rel_next, rel_prev, h1_count, h1_json, h2_json, heading_skipped, word_count, text_ratio_bps, readability_bps, tokens_est, tables_count, lists_count, code_blocks, blockquotes_count, has_time_tag, img_count, img_missing_alt, img_missing_dims, mixed_content_count, form_count, has_schema, schema_types_json, schema_warnings_json, schema_error_count, hsts, csp, xcto, xfo, referrer_policy, cache_control, ai_blocked_bots, exact_text_hash, simhash64, inbound_count, outbound_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+    )?
+    let res_p: Result<(), bsqlite.Error> = try {
+        for p in pages {
+            st_p.bind(1, .Int(p.id))?
+            st_p.bind(2, ov_text(p.url))?
+            st_p.bind(3, ov_text(p.final_url))?
+            st_p.bind(4, ov_text(p.url_template))?
+            st_p.bind(5, .Int(p.status))?
+            st_p.bind(6, ov_opt_text(p.fetch_error))?
+            st_p.bind(7, ov_text(p.transport))?
+            st_p.bind(8, ov_opt_text(p.content_type))?
+            st_p.bind(9, .Int(p.html_bytes))?
+            st_p.bind(10, .Int(p.fetch_ms))?
+            st_p.bind(11, .Int(p.depth))?
+            st_p.bind(12, ov_bool(p.in_sitemap))?
+            st_p.bind(13, ov_bool(p.indexable))?
+            st_p.bind(14, ov_opt_text(p.index_block_reason))?
+            st_p.bind(15, ov_opt_text(p.canonical))?
+            st_p.bind(16, ov_bool(p.canonical_mismatch))?
+            st_p.bind(17, ov_opt_text(p.meta_robots))?
+            st_p.bind(18, ov_opt_text(p.x_robots_tag))?
+            st_p.bind(19, ov_opt_text(p.lang))?
+            st_p.bind(20, ov_opt_text(p.title))?
+            st_p.bind(21, ov_opt_int(p.title_len))?
+            st_p.bind(22, ov_opt_text(p.description))?
+            st_p.bind(23, ov_opt_int(p.desc_len))?
+            st_p.bind(24, ov_opt_text(p.og_title))?
+            st_p.bind(25, ov_opt_text(p.og_image))?
+            st_p.bind(26, ov_opt_text(p.twitter_card))?
+            st_p.bind(27, ov_opt_text(p.rel_next))?
+            st_p.bind(28, ov_opt_text(p.rel_prev))?
+            st_p.bind(29, .Int(p.h1_count))?
+            st_p.bind(30, ov_text(p.h1_json))?
+            st_p.bind(31, ov_text(p.h2_json))?
+            st_p.bind(32, ov_bool(p.heading_skipped))?
+            st_p.bind(33, .Int(p.word_count))?
+            st_p.bind(34, .Int(p.text_ratio_bps))?
+            st_p.bind(35, .Int(p.readability_bps))?
+            st_p.bind(36, .Int(p.tokens_est))?
+            st_p.bind(37, .Int(p.tables_count))?
+            st_p.bind(38, .Int(p.lists_count))?
+            st_p.bind(39, .Int(p.code_blocks))?
+            st_p.bind(40, .Int(p.blockquotes_count))?
+            st_p.bind(41, ov_bool(p.has_time_tag))?
+            st_p.bind(42, .Int(p.img_count))?
+            st_p.bind(43, .Int(p.img_missing_alt))?
+            st_p.bind(44, .Int(p.img_missing_dims))?
+            st_p.bind(45, .Int(p.mixed_content_count))?
+            st_p.bind(46, .Int(p.form_count))?
+            st_p.bind(47, ov_bool(p.has_schema))?
+            st_p.bind(48, ov_text(p.schema_types_json))?
+            st_p.bind(49, ov_text(p.schema_warnings_json))?
+            st_p.bind(50, .Int(p.schema_error_count))?
+            st_p.bind(51, ov_opt_text(p.hsts))?
+            st_p.bind(52, ov_opt_text(p.csp))?
+            st_p.bind(53, ov_opt_text(p.xcto))?
+            st_p.bind(54, ov_opt_text(p.xfo))?
+            st_p.bind(55, ov_opt_text(p.referrer_policy))?
+            st_p.bind(56, ov_opt_text(p.cache_control))?
+            st_p.bind(57, ov_text(p.ai_blocked_bots))?
+            st_p.bind(58, .Int(p.exact_text_hash))?
+            st_p.bind(59, .Int(p.simhash64))?
+            st_p.bind(60, .Int(p.inbound_count))?
+            st_p.bind(61, .Int(p.outbound_count))?
+            while st_p.step(mut db)? is .Row { () }
+            st_p.reset(mut db)?
+        }
+    }
+    finish_stmt(move st_p, mut db)?
+    res_p?
+}
+
+priv fn insert_edges_batch(mut db: bsqlite.Database, edges: [EdgeRecord]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if edges.len == 0 { return }
+    let st_e = db.prepare(
+        "INSERT INTO edges (src_id, dst_url, dst_id, direction, link_type, rel, anchor_text) VALUES (?, ?, ?, ?, ?, ?, ?);"
+    )?
+    let res_e: Result<(), bsqlite.Error> = try {
+        for e in edges {
+            st_e.bind(1, .Int(e.src_id))?
+            st_e.bind(2, ov_text(e.dst_url))?
+            st_e.bind(3, ov_opt_int(e.dst_id))?
+            st_e.bind(4, ov_text(e.direction))?
+            st_e.bind(5, ov_text(e.link_type))?
+            st_e.bind(6, ov_text(e.rel))?
+            st_e.bind(7, ov_text(e.anchor_text))?
+            while st_e.step(mut db)? is .Row { () }
+            st_e.reset(mut db)?
+        }
+    }
+    finish_stmt(move st_e, mut db)?
+    res_e?
+}
+
+priv fn insert_hreflangs_batch(mut db: bsqlite.Database, hreflangs: [HreflangRecord]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if hreflangs.len == 0 { return }
+    let st_h = db.prepare("INSERT INTO hreflangs (src_id, lang, dst_url) VALUES (?, ?, ?);")?
+    let res_h: Result<(), bsqlite.Error> = try {
+        for hl in hreflangs {
+            st_h.bind(1, .Int(hl.src_id))?
+            st_h.bind(2, ov_text(hl.lang))?
+            st_h.bind(3, ov_text(hl.dst_url))?
+            while st_h.step(mut db)? is .Row { () }
+            st_h.reset(mut db)?
+        }
+    }
+    finish_stmt(move st_h, mut db)?
+    res_h?
+}
+
+priv fn insert_custom_batch(mut db: bsqlite.Database, custom_matches: [CustomMatchRecord]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if custom_matches.len == 0 { return }
+    let st_c = db.prepare(
+        "INSERT INTO custom_matches (page_id, url, rule_name, kind, matched, value) VALUES (?, ?, ?, ?, ?, ?);"
+    )?
+    let res_c: Result<(), bsqlite.Error> = try {
+        for cm in custom_matches {
+            st_c.bind(1, .Int(cm.page_id))?
+            st_c.bind(2, ov_text(cm.url))?
+            st_c.bind(3, ov_text(cm.rule_name))?
+            st_c.bind(4, ov_text(cm.kind))?
+            st_c.bind(5, ov_bool(cm.matched))?
+            st_c.bind(6, ov_text(cm.value))?
+            while st_c.step(mut db)? is .Row { () }
+            st_c.reset(mut db)?
+        }
+    }
+    finish_stmt(move st_c, mut db)?
+    res_c?
+}
+
+priv fn insert_redirects_batch(mut db: bsqlite.Database, redirects: [RedirectRecord]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if redirects.len == 0 { return }
+    let st_r = db.prepare(
+        "INSERT INTO redirects (src_url, hop_index, hop_url, status, location) VALUES (?, ?, ?, ?, ?);"
+    )?
+    let res_r: Result<(), bsqlite.Error> = try {
+        for r in redirects {
+            st_r.bind(1, ov_text(r.src_url))?
+            st_r.bind(2, .Int(r.hop_index))?
+            st_r.bind(3, ov_text(r.hop_url))?
+            st_r.bind(4, .Int(r.status))?
+            st_r.bind(5, ov_opt_text(r.location))?
+            while st_r.step(mut db)? is .Row { () }
+            st_r.reset(mut db)?
+        }
+    }
+    finish_stmt(move st_r, mut db)?
+    res_r?
+}
+
+priv fn insert_vitals_batch(mut db: bsqlite.Database, vitals: [LabVitalsRecord]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if vitals.len == 0 { return }
+    let st_v = db.prepare(
+        "INSERT OR REPLACE INTO page_vitals (page_id, fcp_ms, lcp_ms, ttfb_ms, tbt_ms, long_task_count, layout_ms, script_ms, render_total_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"
+    )?
+    let res_v: Result<(), bsqlite.Error> = try {
+        for pv in vitals {
+            st_v.bind(1, .Int(pv.page_id))?
+            st_v.bind(2, ov_opt_int(pv.fcp_ms))?
+            st_v.bind(3, ov_opt_int(pv.lcp_ms))?
+            st_v.bind(4, ov_opt_int(pv.ttfb_ms))?
+            st_v.bind(5, .Int(pv.tbt_ms))?
+            st_v.bind(6, .Int(pv.long_task_count))?
+            st_v.bind(7, .Int(pv.layout_ms))?
+            st_v.bind(8, .Int(pv.script_ms))?
+            st_v.bind(9, .Int(pv.render_total_ms))?
+            while st_v.step(mut db)? is .Row { () }
+            st_v.reset(mut db)?
+        }
+    }
+    finish_stmt(move st_v, mut db)?
+    res_v?
+}
+
+priv fn insert_frontier_batch(mut db: bsqlite.Database, items: [FrontierQueueRecord]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if items.len == 0 { return }
+    let st_fq = db.prepare("INSERT OR IGNORE INTO frontier_queue (url, depth, in_sitemap) VALUES (?, ?, ?);")?
+    let res_fq: Result<(), bsqlite.Error> = try {
+        for fq in items {
+            st_fq.bind(1, ov_text(fq.url))?
+            st_fq.bind(2, .Int(fq.depth))?
+            st_fq.bind(3, ov_bool(fq.in_sitemap))?
+            while st_fq.step(mut db)? is .Row { () }
+            st_fq.reset(mut db)?
+        }
+    }
+    finish_stmt(move st_fq, mut db)?
+    res_fq?
+}
+
+priv fn insert_issues_batch(mut db: bsqlite.Database, issues: [IssueRecord], start_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if issues.len == 0 { return }
+    let st_i = db.prepare(
+        "INSERT INTO issues (id, code, severity, page_id, url, detail_json) VALUES (?, ?, ?, ?, ?, ?);"
+    )?
+    let res_i: Result<(), bsqlite.Error> = try {
+        for idx in 0..issues.len {
+            let iss = issues[idx]
+            st_i.bind(1, .Int(start_id + idx.to_i64()))?
+            st_i.bind(2, ov_text(iss.code))?
+            st_i.bind(3, ov_text(iss.severity))?
+            st_i.bind(4, ov_opt_int(iss.page_id))?
+            st_i.bind(5, ov_opt_text(iss.url))?
+            st_i.bind(6, ov_text(iss.detail_json))?
+            while st_i.step(mut db)? is .Row { () }
+            st_i.reset(mut db)?
+        }
+    }
+    finish_stmt(move st_i, mut db)?
+    res_i?
+}
+
+/// Persist a finalized [[CrawlSnapshot]] atomically into a portable SQLite 3 database at `db_path`.
+pub fn save_crawl_snapshot(db_path: str, overwrite: bool, snap: CrawlSnapshot) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+    if overwrite && (std.sys.Fs.exists(db_path)?) {
+        std.sys.Fs.remove(db_path)?
+        let wal = "${db_path}-wal"
+        let shm = "${db_path}-shm"
+        if std.sys.Fs.exists(wal) ?? false { std.sys.Fs.remove(wal)? }
+        if std.sys.Fs.exists(shm) ?? false { std.sys.Fs.remove(shm)? }
+    }
+
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+
+    init_schema(mut db)?
+    let _ = db.exec("BEGIN;")?
+
+    put_meta(mut db, "target", snap.target)?
+    put_meta(mut db, "seed_origin", snap.seed_origin)?
+    put_meta(mut db, "mode", snap.mode)?
+    put_meta(mut db, "started_at_ns", "${snap.started_at_ns}")?
+    put_meta(mut db, "finished_at_ns", "${snap.finished_at_ns}")?
+    put_meta(mut db, "status", snap.status)?
+    put_meta(mut db, "max_pages", "${snap.max_pages}")?
+    put_meta(mut db, "pages_discovered", "${snap.pages_discovered}")?
+    put_meta(mut db, "pages_crawled", "${snap.pages_crawled}")?
+    put_meta(mut db, "pages_queued", "${snap.pages_queued}")?
+    put_meta(mut db, "truncated", if snap.truncated { "1" } else { "0" })?
+    put_meta(mut db, "graph_usable", if snap.graph_usable { "1" } else { "0" })?
+    put_meta(mut db, "tool_version", TOOL_VERSION)?
+    put_meta(mut db, "schema_version", SCHEMA_VERSION)?
+    put_meta(mut db, "robots_txt_status", "${snap.robots_txt_status}")?
+    put_meta(mut db, "llms_txt_status", "${snap.llms_txt_status}")?
+    put_meta(mut db, "llms_txt_bytes", "${snap.llms_txt_bytes}")?
+
+    insert_pages_batch(mut db, snap.pages.view_of())?
+    insert_edges_batch(mut db, snap.edges.view_of())?
+    insert_hreflangs_batch(mut db, snap.hreflangs.view_of())?
+    insert_custom_batch(mut db, snap.custom_matches.view_of())?
+    insert_redirects_batch(mut db, snap.redirects.view_of())?
+    insert_vitals_batch(mut db, snap.page_vitals.view_of())?
+
+    for sm in snap.sitemaps {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO sitemaps (url, kind, status, entry_count, error) VALUES (?, ?, ?, ?, ?);",
+            [ov_text(sm.url), ov_text(sm.kind), .Int(sm.status), .Int(sm.entry_count), ov_opt_text(sm.error)]
+        )?
+    }
+
+    for ab in snap.ai_bots {
+        let delay_val: bsqlite.OwnedVal = match ab.crawl_delay_ms {
+            .Some(ms) => .Int(ms.to_i64()),
+            .None => .Null,
+        }
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO ai_bots (bot_name, allowed_root, disallow_rules, crawl_delay_ms) VALUES (?, ?, ?, ?);",
+            [ov_text(ab.bot_name), ov_bool(ab.allowed_root), .Int(ab.disallow_rules.to_i64()), delay_val]
+        )?
+    }
+
+    for jd in snap.js_diffs {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO js_diffs (page_id, ssr_word_count, csr_word_count, ssr_links, csr_links, title_changed, canonical_changed, schema_added_by_js) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+            [
+                .Int(jd.page_id),
+                .Int(jd.ssr_word_count),
+                .Int(jd.csr_word_count),
+                .Int(jd.ssr_links),
+                .Int(jd.csr_links),
+                ov_bool(jd.title_changed),
+                ov_bool(jd.canonical_changed),
+                ov_bool(jd.schema_added_by_js),
+            ]
+        )?
+    }
+
+    let st_ll = db.prepare("INSERT INTO llms_links (section, title, url, status) VALUES (?, ?, ?, ?);")?
+    let res_ll: Result<(), bsqlite.Error> = try {
+        for ll in snap.llms_links {
+            st_ll.bind(1, ov_text(ll.section))?
+            st_ll.bind(2, ov_text(ll.title))?
+            st_ll.bind(3, ov_text(ll.url))?
+            st_ll.bind(4, .Int(ll.status))?
+            while st_ll.step(mut db)? is .Row { () }
+            st_ll.reset(mut db)?
+        }
+    }
+    finish_stmt(move st_ll, mut db)?
+    res_ll?
+
+    insert_frontier_batch(mut db, snap.remaining_frontier.view_of())?
+    insert_issues_batch(mut db, snap.issues.view_of(), 1)?
+
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_pages_template ON pages(url_template);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_id);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_id);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_hreflangs_src ON hreflangs(src_id);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_custom_rule ON custom_matches(rule_name);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_issues_code ON issues(code);")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_issues_sev ON issues(severity);")?
+    let _ = db.exec("COMMIT;")?
+}

@@ -1,0 +1,408 @@
+/// Deterministic tests for all audit rules, SARIF 2.1.0, RFC 4180 CSV/JSONL export & redaction,
+/// SQLite query helpers, and typed `Error` validation.
+namespace bleedingfrog
+
+test "audit: canonical chain (A -> B -> C) and canonical non-200 detection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Home Root Page Title</title><link rel=\"canonical\" href=\"https://can.test/\"></head><body><h1>Home</h1><a href=\"/a\">A</a><a href=\"/bad-can\">Bad</a></body></html>"),
+            stub_html_route("/a", 200, "<html><head><title>Page A Canonical Chain</title><link rel=\"canonical\" href=\"https://can.test/b\"></head><body><h1>A</h1><a href=\"/b\">B</a></body></html>"),
+            stub_html_route("/b", 200, "<html><head><title>Page B Canonical Chain</title><link rel=\"canonical\" href=\"https://can.test/c\"></head><body><h1>B</h1><a href=\"/c\">C</a></body></html>"),
+            stub_html_route("/c", 200, "<html><head><title>Page C Final Canonical</title><link rel=\"canonical\" href=\"https://can.test/c\"></head><body><h1>C</h1></body></html>"),
+            stub_html_route("/bad-can", 200, "<html><head><title>Bad Canonical Page</title><link rel=\"canonical\" href=\"https://can.test/gone\"></head><body><h1>Bad</h1><a href=\"/gone\">Gone</a></body></html>"),
+            stub_html_route("/gone", 404, "<h1>404</h1>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig.for_url("https://can.test/").with_max_pages(20).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            assert has_issue_for(snap.issues.view_of(), "canonical.chain", "/a")
+            assert has_issue_for(snap.issues.view_of(), "canonical.non_200", "/bad-can")
+        }
+    }
+}
+
+test "audit: trailing-slash duplicate detection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Root Page Title Here</title></head><body><h1>Home</h1><a href=\"/guide\">No Slash</a><a href=\"/guide/\">With Slash</a></body></html>"),
+            stub_html_route("/guide", 200, "<html><head><title>Guide Without Slash</title></head><body><h1>Guide</h1></body></html>"),
+            stub_html_route("/guide/", 200, "<html><head><title>Guide With Slash</title></head><body><h1>Guide</h1></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig.for_url("https://slash.test/").with_max_pages(10).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            assert has_issue_code(snap.issues.view_of(), "url.trailing_slash_dup")
+        }
+    }
+}
+
+test "audit: hreflang reciprocity, invalid code, and non-200 target detection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, """
+            <html><head>
+              <title>Intl Home Page Title</title>
+              <link rel="alternate" hreflang="en-US" href="https://intl.test/">
+              <link rel="alternate" hreflang="es-ES" href="https://intl.test/es">
+              <link rel="alternate" hreflang="bad_code" href="https://intl.test/fr">
+            </head><body><h1>Home</h1><a href="/es">ES</a><a href="/fr">FR</a></body></html>
+            """),
+            stub_html_route("/es", 200, "<html><head><title>Spanish Page Without Return</title></head><body><h1>ES</h1></body></html>"),
+            stub_html_route("/fr", 404, "<h1>Not Found</h1>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig.for_url("https://intl.test/").with_max_pages(10).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            assert has_issue_for(snap.issues.view_of(), "hreflang.missing_return_tag", "https://intl.test/")
+            assert has_issue_for(snap.issues.view_of(), "hreflang.invalid_code", "https://intl.test/")
+            assert has_issue_for(snap.issues.view_of(), "hreflang.non_200", "https://intl.test/")
+        }
+    }
+}
+
+test "audit: exact duplicate and O(N) 4-band LSH SimHash near-duplicate detection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let body_a = make_filler_body("shared")
+        let body_near = "$body_a extra_tail_word"
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Root Index Page Title</title></head><body><h1>Root</h1><a href=\"/p1\">1</a><a href=\"/p2\">2</a><a href=\"/p3\">3</a></body></html>"),
+            stub_html_route("/p1", 200, "<html><head><title>Exact Copy One Title</title></head><body><h1>Shared Heading</h1><p>$body_a</p></body></html>"),
+            stub_html_route("/p2", 200, "<html><head><title>Exact Copy Two Title</title></head><body><h1>Shared Heading</h1><p>$body_a</p></body></html>"),
+            stub_html_route("/p3", 200, "<html><head><title>Near Copy Three Title</title></head><body><h1>Shared Heading</h1><p>$body_near</p></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig.for_url("https://dup.test/").with_max_pages(10).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            assert has_issue_code(snap.issues.view_of(), "content.exact_duplicate")
+            assert has_issue_code(snap.issues.view_of(), "content.near_duplicate")
+        }
+    }
+}
+
+test "audit: redirect ending in 404 emits redirect.to_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Root Page Title Here</title></head><body><h1>Root</h1><a href=\"/moved\">Moved</a></body></html>"),
+            stub_redirect_route("/moved", 301, "/dead-dest"),
+            stub_html_route("/dead-dest", 404, "<h1>Gone</h1>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig.for_url("https://redir.test/").with_max_pages(10).with_concurrency(1).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            assert has_issue_for(snap.issues.view_of(), "redirect.to_error", "/moved")
+        }
+    }
+}
+
+test "audit: schema_incomplete and social missing tags fire accurately" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, """
+            <html><head>
+              <title>Incomplete Article Schema Page</title>
+              <script type="application/ld+json">{"@type":"Article","headline":"No Author"}</script>
+            </head><body><h1>Article</h1></body></html>
+            """),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig.for_url("https://schema.test/").with_max_pages(5).with_concurrency(1).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            assert has_issue_for(snap.issues.view_of(), "geo.schema_incomplete", "https://schema.test/")
+            assert has_issue_for(snap.issues.view_of(), "social.missing_og", "https://schema.test/")
+            assert has_issue_for(snap.issues.view_of(), "social.missing_twitter_card", "https://schema.test/")
+        }
+    }
+}
+
+test "audit: heading.skipped_level fires on H1->H4 and stays silent on H1->H2->H3" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, "<html><head><title>Good Headings Page</title></head><body><h1>One</h1><h2>Two</h2><h3>Three</h3><a href=\"/bad\">Bad</a></body></html>"),
+            stub_html_route("/bad", 200, "<html><head><title>Skipped Headings Page</title></head><body><h1>One</h1><h4>Four</h4></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig.for_url("https://head.test/").with_max_pages(5).with_concurrency(1).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            assert !has_issue_exact(snap.issues.view_of(), "heading.skipped_level", "https://head.test/")
+            assert has_issue_exact(snap.issues.view_of(), "heading.skipped_level", "https://head.test/bad")
+        }
+    }
+}
+
+test "audit: geo.high_html_bloat and perf.large_html fire on oversized low-text HTML" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let pad = std.bytes.Bytes.with_capacity(115_000)
+        pad.push_str("<html><head><title>Bloated HTML Page Title</title></head><body><h1>Hi</h1><p>Short text.</p><!-- ")
+        for _ in 0..11_000 { pad.push_str("0123456789") }
+        pad.push_str(" --></body></html>")
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_html_route("/", 200, pad.to_str() ?? ""),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let config = CrawlConfig {
+                seed_url: "https://bloat.test/",
+                max_pages: 5,
+                delay_ms: 0,
+                concurrency: 1,
+                large_html_bytes: 50_000,
+            }
+            let snap = run_crawl(config)?
+            assert has_issue_exact(snap.issues.view_of(), "geo.high_html_bloat", "https://bloat.test/")
+            assert has_issue_exact(snap.issues.view_of(), "perf.large_html", "https://bloat.test/")
+        }
+    }
+}
+
+test "audit: perf.slow_page fires when fetch_ms exceeds slow_page_ms threshold" {
+    let p = PageRecord {
+        id: 1,
+        url: "https://slow.test/",
+        final_url: "https://slow.test/",
+        url_template: "/",
+        status: 200,
+        fetch_error: .None,
+        transport: Transport.Http.as_str(),
+        content_type: .Some("text/html"),
+        html_bytes: 2_000,
+        fetch_ms: 3_500,
+        depth: 0,
+        in_sitemap: false,
+        indexable: true,
+        index_block_reason: .None,
+        canonical: .Some("https://slow.test/"),
+        canonical_mismatch: false,
+        meta_robots: .None,
+        x_robots_tag: .None,
+        lang: .Some("en"),
+        title: .Some("Slow Page Title Example"),
+        title_len: .Some(23),
+        description: .Some("Slow page desc"),
+        desc_len: .Some(14),
+        og_title: .Some("Slow"),
+        og_image: .Some("https://slow.test/og.png"),
+        twitter_card: .Some("summary"),
+        rel_next: .None,
+        rel_prev: .None,
+        h1_count: 1,
+        h1_json: "[\"Slow\"]",
+        h2_json: "[]",
+        heading_skipped: false,
+        word_count: 250,
+        text_ratio_bps: 3_000,
+        readability_bps: 6_500,
+        tokens_est: 333,
+        tables_count: 0,
+        lists_count: 1,
+        code_blocks: 0,
+        blockquotes_count: 0,
+        has_time_tag: false,
+        img_count: 0,
+        img_missing_alt: 0,
+        img_missing_dims: 0,
+        mixed_content_count: 0,
+        form_count: 0,
+        has_schema: true,
+        schema_types_json: "[\"WebPage\"]",
+        schema_warnings_json: "[]",
+        schema_error_count: 0,
+        hsts: .Some("max-age=31536000"),
+        csp: .Some("default-src 'self'"),
+        xcto: .Some("nosniff"),
+        xfo: .None,
+        referrer_policy: .None,
+        cache_control: .None,
+        ai_blocked_bots: "",
+        exact_text_hash: 1,
+        simhash64: 1,
+        inbound_count: 0,
+        outbound_count: 0,
+    }
+    let snap = CrawlSnapshot {
+        target: "https://slow.test/",
+        seed_origin: "https://slow.test",
+        mode: CrawlMode.Spider.as_str(),
+        started_at_ns: 0,
+        finished_at_ns: 0,
+        status: "complete",
+        max_pages: 10,
+        pages_discovered: 1,
+        pages_crawled: 1,
+        pages_queued: 0,
+        truncated: false,
+        graph_usable: true,
+        robots_txt_status: 200,
+        llms_txt_status: 200,
+        llms_txt_bytes: 100,
+        slow_page_ms: 2_000,
+        large_html_bytes: 524_288,
+        pages: [p],
+        edges: [],
+        hreflangs: [],
+        custom_matches: [],
+        redirects: [],
+        sitemaps: [],
+        sitemap_urls: [],
+        ai_bots: [],
+        js_diffs: [],
+        llms_links: [],
+        remaining_frontier: [],
+        blocked_linked_urls: [],
+        external_statuses: [],
+        broken_images: [],
+        issues: [],
+    }
+    let fin = finalize_snapshot(move snap)
+    assert has_issue_exact(fin.issues.view_of(), "perf.slow_page", "https://slow.test/")
+}
+
+test "audit: llms.txt broken link detection emits geo.llms_txt_broken_link and persists llms_links" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let llms_body = """
+        # Demo
+        > Demo site
+        ## Docs
+        - [Home](https://llms.test/)
+        - [Missing Doc](https://llms.test/missing-doc)
+        """
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 200, "text/plain", llms_body),
+            stub_html_route("/", 200, "<html><head><title>Demo Home Page Title</title></head><body><h1>Demo</h1></body></html>"),
+            stub_html_route("/missing-doc", 404, "<h1>404</h1>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let td = std.r#test.TempDir.with_prefix("bf-llms-")?
+            defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+            let db_path = std.path.join(td.path(), "llms.db")
+            let config = CrawlConfig.for_url("https://llms.test/").with_max_pages(10).with_concurrency(2).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            assert snap.llms_links.len() == 2
+            assert has_issue_for(snap.issues.view_of(), "geo.llms_txt_broken_link", "https://llms.test/missing-doc")
+            assert !has_issue_code(snap.issues.view_of(), "geo.missing_llms_txt")
+            save_crawl_snapshot(db_path, true, snap)?
+            let rows = query_db_json(db_path, "SELECT url, status FROM llms_links ORDER BY url ASC;")?
+            assert rows.contains("missing-doc") && rows.contains("404")
+        }
+    }
+}
+
+test "audit: SARIF 2.1.0 formatter emits valid decodable SARIF JSON with rules and locations" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let routes = build_full_stub_routes(false)
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let td = std.r#test.TempDir.with_prefix("bf-sarif-")?
+            defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+            let db_path = std.path.join(td.path(), "sarif.db")
+            let config = CrawlConfig.for_url("https://demo.test/").with_max_pages(20).with_concurrency(2).with_delay_ms(0)
+            assert config.user_agent == "BleedingFrog/0.1 (+https://github.com/DreamwareDevelopment/BleedingFrog)"
+            let snap = run_crawl(config)?
+            save_crawl_snapshot(db_path, true, snap)?
+
+            let rep = load_issues_report(db_path, .None, .None, 50, true)?
+            let sarif = format_issues_sarif(rep)
+            assert sarif.contains("\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\"")
+            assert sarif.contains("\"version\":\"2.1.0\"")
+            assert sarif.contains("\"Bleeding Frog\"")
+            assert sarif.contains("\"informationUri\":\"https://github.com/DreamwareDevelopment/BleedingFrog\"")
+            assert sarif.contains("\"artifactLocation\"")
+            let parsed = std.json.decode<std.json.Value>(sarif)?
+            assert parsed is .Object { .. }
+        }
+    }
+}
+
+test "audit: RFC 4180 CSV & JSONL export round-trips through pkg/csv and honors --no-page-text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
+        let llms_body = "# Site\n## Docs\n- [Secret, \"Quoted\" Prompt Injection](https://exp.test/)\n"
+        let routes: Vec<http.StubRoute> = [
+            stub_text_route("/robots.txt", 404, "text/plain", ""),
+            stub_text_route("/sitemap.xml", 404, "text/plain", ""),
+            stub_text_route("/llms.txt", 200, "text/plain", llms_body),
+            stub_html_route("/", 200, "<html><head><title>Export, \"Quoted\" Home</title></head><body><h1>Home</h1></body></html>"),
+        ]
+        provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+            let td = std.r#test.TempDir.with_prefix("bf-exp-")?
+            defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
+            let db_path = std.path.join(td.path(), "exp.db")
+            let config = CrawlConfig.for_url("https://exp.test/").with_max_pages(5).with_concurrency(1).with_delay_ms(0)
+            let snap = run_crawl(config)?
+            save_crawl_snapshot(db_path, true, snap)?
+
+            // Verify pkg/csv round-trip on exported CSV with commas & quotes
+            let raw_csv = export_table_csv(db_path, "llms_links", false)?
+            assert raw_csv.contains("Secret, \"\"Quoted\"\" Prompt Injection")
+            let raw_bytes: [u8] = raw_csv
+            let row_count = csv.count_rows(raw_bytes, csv.Options.rfc4180())?
+            assert row_count == 2
+
+            // Verify --no-page-text prose redaction across CSV & JSONL
+            let clean_csv = export_table_csv(db_path, "llms_links", true)?
+            assert !clean_csv.contains("Prompt Injection") && clean_csv.contains("https://exp.test/")
+
+            let clean_jsonl = export_table_jsonl(db_path, "pages", true)?
+            assert !clean_jsonl.contains("Quoted") && clean_jsonl.contains("https://exp.test/")
+
+            // Verify typed UnknownTable error
+            let bad_res: Result<str, Error> = try {
+                export_table_csv(db_path, "no_such_table", false) catch {
+                    Error { kind, message } => fail Error { kind, message }
+                    _ => fail Error.internal("unexpected bsqlite error")
+                }
+            }
+            match bad_res {
+                .Err(e) => assert e.kind == .UnknownTable,
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+test "audit: validate_crawl_config returns typed InvalidRegex and InvalidSelector errors" {
+    let bad_inc = CrawlConfig { seed_url: "https://a.test/", include_patterns: ["[unclosed"] }
+    match try validate_crawl_config(bad_inc) {
+        .Err(e) => assert e.kind == .InvalidRegex,
+        .Ok(_) => assert false,
+    }
+    let bad_exc = CrawlConfig { seed_url: "https://a.test/", exclude_patterns: ["(bad"] }
+    match try validate_crawl_config(bad_exc) {
+        .Err(e) => assert e.kind == .InvalidRegex,
+        .Ok(_) => assert false,
+    }
+    let bad_sel = CrawlConfig { seed_url: "https://a.test/", selector_rules: [CssSelectorRule { name: "x", raw_selector: "   " }] }
+    match try validate_crawl_config(bad_sel) {
+        .Err(e) => assert e.kind == .InvalidSelector,
+        .Ok(_) => assert false,
+    }
+    let good = CrawlConfig {
+        seed_url: "https://a.test/",
+        include_patterns: ["^https://a\\.test/docs/"],
+        exclude_patterns: ["\\.pdf$"],
+        selector_rules: [CssSelectorRule { name: "h", raw_selector: "main > h1.title" }],
+    }
+    validate_crawl_config(good)?
+}

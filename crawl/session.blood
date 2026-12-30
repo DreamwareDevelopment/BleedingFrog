@@ -1,0 +1,375 @@
+/// RFC 6265 cookie jar loading/saving (`http.CookieJar`), Basic/Bearer authentication headers,
+/// and pre-crawl authenticated session login (`--login-url` / `--login-body`).
+namespace bleedingfrog
+
+priv const B64_ALPHABET: [u8; 64] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '/',
+]
+
+/// Pure-Blood RFC 4648 standard Base64 encoder for HTTP Basic and Proxy-Authorization headers.
+pub fn encode_base64(raw: [u8]) -> str {
+    let n = raw.len
+    if n == 0 { return "" }
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = raw[i].to_u64()
+        let b1 = if i + 1 < n { raw[i + 1].to_u64() } else { 0u64 }
+        let b2 = if i + 2 < n { raw[i + 2].to_u64() } else { 0u64 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(B64_ALPHABET[(triple >> 18) & 63])
+        out.push_byte(B64_ALPHABET[(triple >> 12) & 63])
+        if i + 1 < n {
+            out.push_byte(B64_ALPHABET[(triple >> 6) & 63])
+        } else {
+            out.push_byte('=')
+        }
+        if i + 2 < n {
+            out.push_byte(B64_ALPHABET[triple & 63])
+        } else {
+            out.push_byte('=')
+        }
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns `true` when `name` is an authentication/credential header that must never leak off-origin.
+pub fn is_sensitive_header_name(name: str) -> bool {
+    let lo = ascii_lower(name.trim())
+    lo == "authorization" || lo == "proxy-authorization" || lo == "cookie" ||
+        lo == "x-api-key" || lo == "api-key" || lo == "x-auth-token"
+}
+
+/// Returns `true` when `target_url` shares the exact `(scheme, host, port)` origin with `auth_origin`.
+pub fn is_same_auth_origin(target_url: str, auth_origin: Option<str>) -> bool {
+    match auth_origin {
+        .Some(ao) => {
+            if ao.is_empty() { return false }
+            match url_origin(target_url) {
+                .Some(u) => u == ao,
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Build request headers for `target_url`, attaching `Authorization` (`--bearer`/`--basic-auth`)
+/// and sensitive `-H` headers strictly when `target_url` matches `auth_origin` (exact origin;
+/// never leaked to external link/image probes, off-origin redirects, or HTTPS->HTTP downgrades).
+pub fn build_effective_headers_for_url(
+    config: CrawlConfig,
+    target_url: str,
+    auth_origin: Option<str>,
+) -> Vec<(str, str)> {
+    let allow_auth = is_same_auth_origin(target_url, auth_origin)
+    let out: Vec<(str, str)> = []
+    let has_auth = false
+    for (hn, hv) in config.custom_headers {
+        if is_sensitive_header_name(hn) && !allow_auth {
+            continue
+        }
+        if ascii_lower(hn) == "authorization" { has_auth = true }
+        out.push((hn.clone(), hv.clone()))
+    }
+    if allow_auth && !has_auth {
+        if config.bearer_token is .Some(tok) {
+            if !tok.is_empty() {
+                out.push(("Authorization", "Bearer $tok"))
+                has_auth = true
+            }
+        }
+    }
+    if allow_auth && !has_auth {
+        if config.basic_auth is .Some(creds) {
+            if !creds.is_empty() {
+                let b64 = encode_base64(std.bytes.of_str(creds).view_of())
+                out.push(("Authorization", "Basic $b64"))
+            }
+        }
+    }
+    out
+}
+
+priv fn seed_cookie_pair(
+    mut jar: http.CookieJar,
+    host: str,
+    path: str,
+    is_https: bool,
+    raw_pair: str,
+    now_secs: i64,
+) {
+    let trimmed = raw_pair.trim()
+    if trimmed.is_empty() || !trimmed.contains("=") { return }
+    let _ = jar.store_set_cookie(host, path, is_https, trimmed, now_secs)
+}
+
+/// Parse Netscape `cookies.txt`, JSON array/object, or `name=value` lines into `jar`.
+pub fn load_cookies_text_into_jar(
+    mut jar: http.CookieJar,
+    text: str,
+    default_host: str,
+    default_https: bool,
+    now_secs: i64,
+) -> u64 {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return 0 }
+    let before = jar.len()
+
+    if trimmed.starts_with("[") || trimmed.starts_with("{") {
+        if (try std.json.decode<std.json.Value>(trimmed)) is .Ok(val) {
+            match val {
+                .List { items } => {
+                    for idx in 0..items.len() {
+                        let it = items[idx]
+                        let name = match json_field(it, "name") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+                        let value = match json_field(it, "value") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+                        if name.is_empty() { continue }
+                        let domain_opt: Option<str> = match json_field(it, "domain") {
+                            .Some(v) => json_as_str(v),
+                            .None => .None,
+                        }
+                        let domain = domain_opt ?? default_host
+                        let path = match json_field(it, "path") { .Some(v) => json_as_str(v) ?? "/", .None => "/" }
+                        let sec = match json_field(it, "secure") {
+                            .Some(.Bool { value: b }) => b,
+                            _ => default_https,
+                        }
+                        let clean_dom = if domain.starts_with(".") { domain[1..domain.len()].clone() } else { domain }
+                        let hdr = if domain.starts_with(".") {
+                            "${name}=${value}; Domain=${clean_dom}; Path=${path}"
+                        } else {
+                            "${name}=${value}; Path=${path}"
+                        }
+                        let full = if sec { "${hdr}; Secure" } else { hdr }
+                        let _ = jar.store_set_cookie(clean_dom, path, sec || default_https, full, now_secs)
+                    }
+                },
+                .Object { keys, values } => {
+                    for i in 0..keys.len() {
+                        if json_as_str(values[i]) is .Some(v) {
+                            seed_cookie_pair(mut jar, default_host, "/", default_https, "${keys[i]}=${v}", now_secs)
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        return if jar.len() >= before { jar.len() - before } else { 0 }
+    }
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        if line.starts_with("#") && !line.starts_with("#HttpOnly_") { continue }
+        let effective = if line.starts_with("#HttpOnly_") { line[10..line.len()].clone() } else { line }
+        if effective.contains("\t") {
+            let cols = effective.split("\t")
+            if cols.len() >= 7 {
+                let dom_raw = cols[0].trim()
+                let path = cols[2].trim()
+                let sec = ascii_lower(cols[3].trim()) == "true"
+                let name = cols[5].trim()
+                let value = cols[6].trim()
+                if !name.is_empty() && !dom_raw.is_empty() {
+                    let clean_dom = if dom_raw.starts_with(".") { dom_raw[1..dom_raw.len()].clone() } else { dom_raw.clone() }
+                    let hdr = if dom_raw.starts_with(".") {
+                        "${name}=${value}; Domain=${clean_dom}; Path=${if path.is_empty() { "/" } else { path }}"
+                    } else {
+                        "${name}=${value}; Path=${if path.is_empty() { "/" } else { path }}"
+                    }
+                    let full = if sec { "${hdr}; Secure" } else { hdr }
+                    let _ = jar.store_set_cookie(clean_dom, if path.is_empty() { "/" } else { path }, sec || default_https, full, now_secs)
+                }
+            }
+        } else {
+            seed_cookie_pair(mut jar, default_host, "/", default_https, effective, now_secs)
+        }
+    }
+    if jar.len() >= before { jar.len() - before } else { 0 }
+}
+
+priv fn hex_bytes_lower(raw: [u8]) -> str {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let out = std.bytes.Bytes.with_capacity(raw.len * 2)
+    for i in 0..raw.len {
+        let b = raw[i]
+        out.push_byte(hex[(b >> 4).to_u64()])
+        out.push_byte(hex[(b & 15).to_u64()])
+    }
+    out.to_str() ?? "00000000"
+}
+
+/// Atomically write sensitive text (such as session cookies) to `path` with mode `0600` (`O_CREAT|O_EXCL` temp + rename).
+pub fn write_private_file_0600(
+    path: str,
+    content: str,
+) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let rand_bytes = std.sys.Random.bytes(8) catch {
+        std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: path.clone() }
+    }
+    let tmp_path = "${path}.tmp.${hex_bytes_lower(rand_bytes.view_of())}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .ReadWriteCreateNew, 384u32)?
+    let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())
+    let close_res: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    match write_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            std.sys.Fs.remove(tmp_path) ?? ()
+            fail e
+        },
+    }
+    match close_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            std.sys.Fs.remove(tmp_path) ?? ()
+            fail e
+        },
+    }
+    std.sys.Fs.rename(tmp_path, path) catch {
+        e => {
+            std.sys.Fs.remove(tmp_path) ?? ()
+            fail e
+        }
+    }
+}
+
+/// Resolve the canonical seed URL used to scope initial cookie-jar entries across CLI, MCP, and `--resume`.
+pub fn resolve_cookie_seed(config: CrawlConfig) -> str needs { std.sys.Fs } {
+    if !config.seed_url.is_empty() {
+        return normalize_seed_url(config.seed_url, config.allow_http, config.strip_query) ?? ""
+    }
+    if !config.list_urls.is_empty() {
+        return normalize_seed_url(config.list_urls[0], config.allow_http, config.strip_query) ?? ""
+    }
+    if config.resume_from is .Some(rp) {
+        if (try bsqlite.Database.open(rp)) is .Ok(db) {
+            defer bsqlite.Database.close(move db)
+            if (try read_meta(mut db, "target")) is .Ok(.Some(t)) {
+                if !t.is_empty() {
+                    return normalize_seed_url(t, config.allow_http, config.strip_query) ?? t
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Build a shared, thread-safe RFC 6265 [[http.CookieJar]] hydrated from CLI `-b`, `--cookie-file`,
+/// and any existing `--cookie-jar` JSON file (bounded regular-file reads <= 4 MB).
+pub fn build_shared_cookie_jar(
+    config: CrawlConfig,
+    seed_url: str,
+) -> std.sync.Shared<std.sync.Mutex<http.CookieJar>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let key = make_sip_key()?
+    let jar = http.CookieJar.with_key(key)
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let host = url_host(seed_url)
+    let is_https = seed_url.starts_with("https://")
+
+    if config.cookie_jar_path is .Some(jp) {
+        if (std.sys.Fs.exists(jp) ?? false) {
+            let raw_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(jp, 4_194_304)
+            if raw_opt is .Some(raw) {
+                if (try raw.to_str()) is .Ok(txt) {
+                    let _ = load_cookies_text_into_jar(mut jar, txt, host, is_https, now_secs)
+                }
+            }
+        }
+    }
+    if config.cookie_file is .Some(cf) {
+        let raw_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(cf, 4_194_304)
+        if raw_opt is .Some(raw) {
+            if (try raw.to_str()) is .Ok(txt) {
+                let _ = load_cookies_text_into_jar(mut jar, txt, host, is_https, now_secs)
+            }
+        }
+    }
+    if !host.is_empty() {
+        for pair in config.cookies {
+            seed_cookie_pair(mut jar, host, "/", is_https, pair, now_secs)
+        }
+    }
+
+    std.sync.Shared.new_mutex<http.CookieJar>(move jar)
+}
+
+/// Serialize active cookies for `target_url` in `jar` atomically to a mode-`0600` JSON cookie jar file (`--cookie-jar`).
+pub fn save_shared_cookie_jar(
+    jar: view std.sync.Shared<std.sync.Mutex<http.CookieJar>>,
+    target_url: str,
+    path: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let host = url_host(target_url)
+    let is_https = target_url.starts_with("https://")
+    let out = std.bytes.Bytes.new()
+    out.push_str("[\n")
+    std.sync.Shared.with_mutex<http.CookieJar, ()>(jar, { mut j =>
+        let matched = j.matching_cookies(host, "/", is_https, now_secs)
+        for i in 0..matched.len() {
+            if i > 0 { out.push_str(",\n") }
+            let ck = matched[i]
+            out.push_str("  {\"name\":")
+            std.json.push_str(mut out, ck.name)
+            out.push_str(",\"value\":")
+            std.json.push_str(mut out, ck.value)
+            out.push_str(",\"domain\":")
+            std.json.push_str(mut out, ck.domain)
+            out.push_str(",\"path\":")
+            std.json.push_str(mut out, ck.path)
+            out.push_str(",\"secure\":")
+            out.push_str(if ck.secure { "true" } else { "false" })
+            out.push_byte('}')
+        }
+    })
+    out.push_str("\n]\n")
+    write_private_file_0600(path, out.to_str() ?? "[]\n")?
+}
+
+/// Execute an optional pre-crawl authenticated login `POST` request (`--login-url`) so any
+/// `Set-Cookie` headers are captured into the active `http.Client.Cookies` jar before spidering.
+/// Fails closed if `--proxy` is active for the login host (never leaks credentials outside the proxy).
+pub fn run_session_login(config: CrawlConfig) needs { http.Client } fails { Error } {
+    let raw_login_url = match config.login_url {
+        .Some(u) => u,
+        .None => return,
+    }
+    let login_url = normalize_seed_url(raw_login_url, config.allow_http, .None)
+        ?? fail Error.invalid_input("invalid or disallowed --login-url '$raw_login_url'")
+    if proxy_blocks_direct_egress(config, login_url) {
+        fail Error.invalid_input("session login refused: --login-url cannot bypass --proxy (add login host to --no-proxy or supply --cookie-file)")
+    }
+    let timeout = http.ClientTimeout {
+        connect_ms: if config.timeout_ms < 8_000 { config.timeout_ms } else { 8_000 },
+        headers_ms: config.timeout_ms,
+        idle_ms: config.timeout_ms,
+        total_ms: config.timeout_ms,
+    }
+    let body = config.login_body ?? ""
+    let request = http.ClientRequest.post(login_url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(1_048_576)
+        .with_text_body(body)
+    let ct_req: Option<http.ClientRequest> = try request.clone().with_header("Content-Type", config.login_content_type)
+    if ct_req is .Some(updated) {
+        request = updated
+    }
+    let login_origin = url_origin(login_url)
+    for (hn, hv) in build_effective_headers_for_url(config, login_url, login_origin) {
+        let next_req: Option<http.ClientRequest> = try request.clone().with_header(hn, hv)
+        if next_req is .Some(updated) {
+            request = updated
+        }
+    }
+    let resp = http.Client.execute(request) catch {
+        err => fail Error.invalid_input("session login failed: ${format_client_error(err)}")
+    }
+    if resp.status >= 400 {
+        fail Error.invalid_input("session login returned HTTP ${resp.status}")
+    }
+}

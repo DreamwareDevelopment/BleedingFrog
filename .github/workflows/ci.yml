@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Check, Lexicon Lint, Dead-Code, Guard, ASan & Release Build (Linux)
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "0.0.26"
+      BLOOD_LINUX_X86_64_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install verified Blood v${{ env.BLOOD_VERSION }} archive
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "$tmp/$archive"
+          echo "${BLOOD_LINUX_X86_64_SHA256}  ${tmp}/${archive}" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          test -x "$HOME/.local/blood/blood"
+          test -s "$HOME/.local/blood/std-store/sysroot.k2"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: blood --version
+
+      - name: Type-check, Lexicon Lint & Dead-Code Audit
+        run: |
+          blood check
+          blood lint
+          blood lint --dead \
+            --entry bleedingfrog.main \
+            --entry bleedingfrog.bench_html_extract \
+            --entry bleedingfrog.bench_html_css_selectors \
+            --entry bleedingfrog.bench_simhash64 \
+            --entry bleedingfrog.bench_url_normalize \
+            --entry bleedingfrog.bench_robots_match \
+            --entry bleedingfrog.bench_url_fingerprint_128 \
+            --entry bleedingfrog.bench_csr_pagerank
+
+      - name: Run offline test suite (native + --guard + --release --asan)
+        run: |
+          blood test --show-output
+          blood test --guard
+          blood test --release --asan
+
+      - name: Build release binary & CLI smoke test
+        run: |
+          blood build --release bleedingfrog.main -o bleedingfrog
+          ls -lh bleedingfrog
+          ./bleedingfrog version
+          ./bleedingfrog help > /dev/null

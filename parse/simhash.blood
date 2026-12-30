@@ -1,0 +1,148 @@
+/// Content fingerprinting (exact FNV-1a normalized hash, 64-bit 3-shingle SimHash),
+/// Flesch readability scoring, and BCP 47 `hreflang` code validation.
+namespace bleedingfrog
+
+/// Compute a 64-bit 3-word-shingle SimHash over normalized visible page words.
+/// Uses a stack-allocated 64-lane accumulator (`[i64; 64]`) and reusable shingle buffer.
+@overflow(wrap)
+pub fn compute_simhash64(words: [str]) -> u64 {
+    let n = words.len
+    if n == 0 { return 0 }
+    let acc: [i64; 64] = [0; 64]
+    if n < 3 {
+        for w in words {
+            let h = std.hash.fnv1a(w)
+            for bit in 0u64..64u64 {
+                if ((h >> bit) & 1u64) == 1u64 {
+                    acc[bit] = acc[bit] + 1
+                } else {
+                    acc[bit] = acc[bit] - 1
+                }
+            }
+        }
+    } else {
+        let cap = if n > 4000 { 4000 } else { n }
+        let shingle = std.bytes.Bytes.with_capacity(64)
+        for i in 0..(cap - 2) {
+            shingle.clear()
+            shingle.push_str(words[i])
+            shingle.push_byte(' ')
+            shingle.push_str(words[i + 1])
+            shingle.push_byte(' ')
+            shingle.push_str(words[i + 2])
+            let h = std.hash.fnv1a(shingle.view_of())
+            for bit in 0u64..64u64 {
+                if ((h >> bit) & 1u64) == 1u64 {
+                    acc[bit] = acc[bit] + 1
+                } else {
+                    acc[bit] = acc[bit] - 1
+                }
+            }
+        }
+    }
+    let fp: u64 = 0
+    for bit in 0u64..64u64 {
+        if acc[bit] > 0 {
+            fp = fp | (1u64 << bit)
+        }
+    }
+    fp
+}
+
+/// Compute an exact FNV-1a 64-bit hash over normalized visible words separated by single spaces.
+pub fn compute_exact_text_hash(words: [str]) -> u64 {
+    if words.len == 0 { return 0 }
+    let buf = std.bytes.Bytes.with_capacity(words.len * 6)
+    for i in 0..words.len {
+        if i > 0 { buf.push_byte(' ') }
+        buf.push_str(words[i])
+    }
+    std.hash.fnv1a(buf.view_of())
+}
+
+/// Compute the bit-level Hamming distance (`0..=64`) between two 64-bit fingerprints.
+pub fn hamming_distance_u64(a: u64, b: u64) -> u64 {
+    let x = a ^ b
+    let c: u64 = 0
+    while x != 0 {
+        x = x & (x - 1)
+        c += 1
+    }
+    c
+}
+
+/// Reinterpret a `u64` fingerprint as SQLite-storable signed `i64` preserving all 64 bits.
+pub fn simhash_to_i64(hash: u64) -> i64 {
+    hash.to_i64()
+}
+
+/// Recover the original `u64` fingerprint from its signed `i64` SQLite representation.
+pub fn i64_to_simhash(value: i64) -> u64 {
+    value.to_u64()
+}
+
+/// Validate a BCP 47 `hreflang` tag (`en`, `en-US`, `zh-Hans-CN`, `es-419`, or `x-default`).
+pub fn is_valid_hreflang(raw: str) -> bool {
+    let s = ascii_lower(raw.trim())
+    if s.is_empty() { return false }
+    if s == "x-default" { return true }
+    let parts = s.split("-")
+    if parts.is_empty() || parts.len() > 3 { return false }
+    let p0: [u8] = parts[0]
+    if p0.len != 2 && p0.len != 3 { return false }
+    for i in 0..p0.len {
+        if !is_ascii_alpha(p0[i]) { return false }
+    }
+    if parts.len() >= 2 {
+        let p1: [u8] = parts[1]
+        let ok_script = p1.len == 4
+        let ok_region2 = p1.len == 2
+        let ok_region3 = p1.len == 3
+        if !ok_script && !ok_region2 && !ok_region3 { return false }
+        for i in 0..p1.len {
+            let b = p1[i]
+            if ok_region3 {
+                if !(b >= '0' && b <= '9') { return false }
+            } else if !is_ascii_alpha(b) {
+                return false
+            }
+        }
+    }
+    if parts.len() == 3 {
+        let p2: [u8] = parts[2]
+        if p2.len != 2 && p2.len != 3 { return false }
+        for i in 0..p2.len {
+            if !is_ascii_alnum(p2[i]) { return false }
+        }
+    }
+    true
+}
+
+priv fn is_vowel(b: u8) -> bool {
+    b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u' || b == 'y'
+}
+
+priv fn estimate_syllables(word: str) -> u64 {
+    let bytes: [u8] = word
+    let n = bytes.len
+    if n <= 3 { return 1 }
+    let syl: u64 = 0
+    let prev_v = false
+    for i in 0..n {
+        let v = is_vowel(bytes[i])
+        if v && !prev_v { syl += 1 }
+        prev_v = v
+    }
+    if bytes[n - 1] == 'e' && syl > 1 { syl -= 1 }
+    if syl == 0 { 1 } else { syl }
+}
+
+priv fn compute_flesch_readability_bps(word_count: u64, sentence_count: u64, syllable_count: u64) -> i64 {
+    if word_count < 20 { return 0 }
+    let sents = if sentence_count == 0 { 1.0 } else { sentence_count.to_f64() }
+    let wf = word_count.to_f64()
+    let sf = syllable_count.to_f64()
+    let fre = 206.835 - 1.015 * (wf / sents) - 84.6 * (sf / wf)
+    let scaled = (fre * 100.0).to_i64()
+    if scaled < 0 { 0 } else if scaled > 10_000 { 10_000 } else { scaled }
+}

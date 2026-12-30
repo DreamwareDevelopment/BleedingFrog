@@ -1,0 +1,281 @@
+/// WHATWG URL normalization, query-stripping, crawl-scope checks, and URL template clustering helpers.
+namespace bleedingfrog
+
+@derive(Copy, std.Eq, std.Show)
+pub enum QueryStripMode {
+    None
+    Tracking
+    All
+}
+
+pub fn parse_query_strip_mode(s: str) -> Option<QueryStripMode> {
+    let lo = ascii_lower(s.trim())
+    if lo == "none" { .Some(.None) }
+    else if lo == "tracking" { .Some(.Tracking) }
+    else if lo == "all" { .Some(.All) }
+    else { .None }
+}
+
+priv fn is_tracking_param(key: str) -> bool {
+    let k = ascii_lower(key)
+    if k.starts_with("utm_") { return true }
+    k == "fbclid" || k == "gclid" || k == "gbraid" || k == "wbraid" ||
+        k == "msclkid" || k == "mc_cid" || k == "mc_eid" || k == "igshid" ||
+        k == "ref_src" || k == "yclid" || k == "_hsenc" || k == "_hsmi" ||
+        k == "mkt_tok"
+}
+
+priv fn rebuild_url_from(u: std.url.Url, query: Option<str>) -> str {
+    let b = std.bytes.Bytes.with_capacity(u.text.len() + 4)
+    b.push_str(u.scheme)
+    b.push_str("://")
+    b.push_str(u.host)
+    if u.port is .Some(p) {
+        let is_default = (u.scheme == "http" && p == 80u16) || (u.scheme == "https" && p == 443u16)
+        if !is_default {
+            b.push_byte(':')
+            b.push_u64(p.to_u64())
+        }
+    }
+    if u.path.is_empty() {
+        b.push_byte('/')
+    } else {
+        b.push_str(u.path)
+    }
+    if query is .Some(q) {
+        if !q.is_empty() {
+            b.push_byte('?')
+            b.push_str(q)
+        }
+    }
+    b.to_str() ?? u.text.clone()
+}
+
+priv fn filter_query(raw_q: str, mode: QueryStripMode) -> Option<str> {
+    match mode {
+        .All => .None,
+        .None => if raw_q.is_empty() { .None } else { .Some(raw_q.clone()) },
+        .Tracking => {
+            if raw_q.is_empty() { return .None }
+            let parts = raw_q.split("&")
+            let kept: Vec<str> = []
+            for p in parts {
+                if p.is_empty() { continue }
+                let eq = p.find("=") catch { std.NotFound {} => p.len() }
+                let key = p[0..eq]
+                if !is_tracking_param(key) {
+                    kept.push(p.clone())
+                }
+            }
+            if kept.is_empty() { .None } else { .Some(std.text.join(kept, "&")) }
+        },
+    }
+}
+
+priv fn has_raw_ctl_byte(s: str) -> bool {
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b < 0x20 || b == 0x7f { return true }
+    }
+    false
+}
+
+/// Normalize an absolute http(s) URL (strips fragments, default ports, tracking params).
+pub fn normalize_url(raw: str, mode: QueryStripMode) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || has_raw_ctl_byte(trimmed) { return .None }
+    let u = std.url.parse(trimmed) catch { std.Malformed { .. } => return .None }
+    if u.scheme != "http" && u.scheme != "https" { return .None }
+    if u.host.is_empty() { return .None }
+    let q: Option<str> = match u.query {
+        .Some(qs) => filter_query(qs, mode),
+        .None => .None,
+    }
+    let rebuilt = rebuild_url_from(u, q)
+    if has_raw_ctl_byte(rebuilt) { return .None }
+    .Some(rebuilt)
+}
+
+/// Resolve a relative or absolute reference against `base`, returning a normalized http(s) URL.
+pub fn resolve_and_normalize(base: str, href: str, mode: QueryStripMode) -> Option<str> {
+    let t = href.trim()
+    if t.is_empty() || t.starts_with("#") || has_raw_ctl_byte(t) { return .None }
+    let lo = ascii_lower(t)
+    if lo.starts_with("javascript:") || lo.starts_with("mailto:") ||
+        lo.starts_with("tel:") || lo.starts_with("data:") || lo.starts_with("blob:") {
+        return .None
+    }
+    let u = std.url.resolve(base, t) catch { std.Malformed { .. } => return .None }
+    if u.scheme != "http" && u.scheme != "https" { return .None }
+    if u.host.is_empty() { return .None }
+    let q: Option<str> = match u.query {
+        .Some(qs) => filter_query(qs, mode),
+        .None => .None,
+    }
+    let rebuilt = rebuild_url_from(u, q)
+    if has_raw_ctl_byte(rebuilt) { return .None }
+    .Some(rebuilt)
+}
+
+/// Normalize a user-supplied seed URL (defaults bare hostnames to `https://` and refuses cleartext
+/// `http://` unless `allow_http` is explicitly enabled).
+pub fn normalize_seed_url(raw: str, allow_http: bool, mode: QueryStripMode) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || has_raw_ctl_byte(t) { return .None }
+    let lo = ascii_lower(t)
+    let candidate = if lo.starts_with("http://") {
+        if !allow_http { return .None }
+        t
+    } else if lo.starts_with("https://") {
+        t
+    } else if allow_http && (lo.starts_with("localhost") || lo.starts_with("127.0.0.1")) {
+        "http://$t"
+    } else {
+        "https://$t"
+    }
+    let norm = normalize_url(candidate, mode) ?? return .None
+    if !allow_http && norm.starts_with("http://") { return .None }
+    .Some(norm)
+}
+
+pub fn url_origin(url: str) -> Option<str> {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return .None }
+    if u.host.is_empty() { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_str(u.scheme)
+    b.push_str("://")
+    b.push_str(u.host)
+    if u.port is .Some(p) {
+        let is_default = (u.scheme == "http" && p == 80u16) || (u.scheme == "https" && p == 443u16)
+        if !is_default {
+            b.push_byte(':')
+            b.push_u64(p.to_u64())
+        }
+    }
+    let out = b.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(out)
+}
+
+pub fn url_host(url: str) -> str {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return "" }
+    u.host
+}
+
+pub fn url_path(url: str) -> str {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return "/" }
+    if u.path.is_empty() { "/" } else { u.path }
+}
+
+pub fn url_path_and_query(url: str) -> str {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return "/" }
+    let p = if u.path.is_empty() { "/" } else { u.path }
+    match u.query {
+        .Some(q) if !q.is_empty() => "${p}?${q}",
+        _ => p,
+    }
+}
+
+pub fn host_in_scope(seed_host: str, candidate_host: str, allow_subdomains: bool) -> bool {
+    let s = ascii_lower(seed_host)
+    let c = ascii_lower(candidate_host)
+    if s.is_empty() || c.is_empty() { return false }
+    if c == s { return true }
+    let s_bare = if s.starts_with("www.") { s[4..s.len()] } else { s[0..s.len()] }
+    let c_bare = if c.starts_with("www.") { c[4..c.len()] } else { c[0..c.len()] }
+    if c_bare == s_bare { return true }
+    if allow_subdomains {
+        let suffix = ".${s_bare}"
+        return c.ends_with(suffix)
+    }
+    false
+}
+
+/// Returns true if the URL path obviously points to a non-HTML binary asset we should not spider.
+pub fn is_likely_binary_url(url: str) -> bool {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    let p = ascii_lower(u.path)
+    p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") ||
+        p.ends_with(".gif") || p.ends_with(".webp") || p.ends_with(".svg") ||
+        p.ends_with(".ico") || p.ends_with(".avif") || p.ends_with(".pdf") ||
+        p.ends_with(".zip") || p.ends_with(".tar") || p.ends_with(".gz") ||
+        p.ends_with(".mp4") || p.ends_with(".mp3") || p.ends_with(".webm") ||
+        p.ends_with(".woff") || p.ends_with(".woff2") || p.ends_with(".ttf") ||
+        p.ends_with(".eot") || p.ends_with(".css") || p.ends_with(".js") ||
+        p.ends_with(".mjs") || p.ends_with(".map") || p.ends_with(".wasm")
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+priv fn is_hex_or_uuid(s: str) -> bool {
+    if s.len() < 16 { return false }
+    let hex_n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if is_hex {
+            hex_n += 1
+        } else if b != '-' && b != '_' {
+            return false
+        }
+    }
+    hex_n >= 16
+}
+
+priv fn is_ascii_digits_range(s: str, lo: u64, hi: u64) -> bool {
+    if lo >= hi || hi > s.len() { return false }
+    for i in lo..hi {
+        let b = s.byte(i)
+        if !(b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+priv fn is_date_segment(s: str) -> bool {
+    if s.len() == 10 && s.byte(4) == '-' && s.byte(7) == '-' {
+        return is_ascii_digits_range(s, 0, 4) && is_ascii_digits_range(s, 5, 7) && is_ascii_digits_range(s, 8, 10)
+    }
+    if s.len() == 4 && (s.starts_with("19") || s.starts_with("20")) && is_all_digits(s) {
+        return true
+    }
+    false
+}
+
+/// Split a URL path into clean non-empty segments.
+pub fn url_path_segments(url: str) -> Vec<str> {
+    let p = url_path(url)
+    let raw = p.split("/")
+    let out: Vec<str> = []
+    for seg in raw {
+        if !seg.is_empty() {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+/// Classify a single dynamic-looking URL path segment into a placeholder (`{id}`, `{uuid}`, `{date}`, `{slug}`).
+pub fn classify_dynamic_segment(seg: str, depth_idx: u64, sibling_cardinality: u64) -> str {
+    if is_date_segment(seg) { return "{date}" }
+    if is_hex_or_uuid(seg) { return "{uuid}" }
+    if is_all_digits(seg) {
+        // Keep short root-level version prefixes like `/3/` literal; numeric IDs elsewhere become `{id}`
+        if depth_idx == 0 && seg.len() <= 2 {
+            return seg.clone()
+        }
+        return "{id}"
+    }
+    // High-cardinality leaf/deep segment with hyphens or .html suffix
+    if depth_idx >= 1 && sibling_cardinality >= 3 {
+        if seg.ends_with(".html") { return "{page}.html" }
+        return "{slug}"
+    }
+    seg.clone()
+}

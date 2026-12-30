@@ -1,0 +1,12 @@
+# Built binaries
+/bleedingfrog
+/target/
+*.exe
+
+# Crawl snapshots
+*.db
+*.db-wal
+*.db-shm
+
+# OS / editor
+.DS_Store

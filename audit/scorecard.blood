@@ -1,0 +1,513 @@
+/// 5-axis 0-100 Site Health & GEO Scorecard (with latency percentiles & URL template rollups)
+/// and topical x PageRank Internal Link Opportunity Recommender.
+namespace bleedingfrog
+
+/// Per-template rollup entry embedded in [[ScorecardReport.templates]].
+@derive(std.Eq, std.Show, std.Json)
+pub struct TemplateSummary {
+    pub template: str
+    pub pages: i64
+    pub indexable_pages: i64
+    pub error_pages: i64
+    pub avg_words: i64
+    pub avg_fetch_ms: i64
+    pub pagerank_share_bp: i64
+}
+
+/// Complete 5-axis Site Health & GEO Scorecard produced by [[compute_scorecard]].
+@derive(std.Eq, std.Show, std.Json)
+pub struct ScorecardReport {
+    pub target: str
+    pub pages_crawled: i64
+    pub graph_usable: bool
+    pub overall_score: i64
+    pub grade: str
+    pub crawlability_score: i64
+    pub architecture_score: i64
+    pub onpage_score: i64
+    pub geo_score: i64
+    pub security_perf_score: i64
+    pub indexable_pct: i64
+    pub schema_coverage_pct: i64
+    pub avg_word_count: i64
+    pub avg_tokens_est: i64
+    pub avg_readability_bps: i64
+    pub latency_avg_ms: i64
+    pub latency_p50_ms: i64
+    pub latency_p95_ms: i64
+    pub latency_p99_ms: i64
+    pub ai_bots_allowed: i64
+    pub ai_bots_total: i64
+    pub llms_txt_status: i64
+    pub llms_txt_links_total: i64
+    pub llms_txt_links_broken: i64
+    pub templates: Vec<TemplateSummary>
+}
+
+/// Single recommended donor -> underlinked target internal link.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LinkOpportunity {
+    pub score: i64
+    pub donor_url: str
+    pub target_url: str
+    pub donor_pagerank_bp: i64
+    pub target_inbound: i64
+    pub target_depth: i64
+    pub shared_terms: Vec<str>
+    pub reason: str
+}
+
+/// Ranked internal linking recommendations produced by [[compute_link_opportunities]].
+@derive(std.Eq, std.Show, std.Json)
+pub struct LinkOpsReport {
+    pub target: str
+    pub pages_crawled: i64
+    pub underlinked_candidates: i64
+    pub opportunities: Vec<LinkOpportunity>
+}
+
+/// Clamp a scorecard value into `0..=100`.
+pub fn clamp_score(value: i64) -> i64 {
+    if value < 0 { 0 } else if value > 100 { 100 } else { value }
+}
+
+/// Convert a `0..=100` numeric score into a standard letter grade (`A+` through `F`).
+pub fn score_to_grade(score: i64) -> str {
+    if score >= 97 { "A+" }
+    else if score >= 93 { "A" }
+    else if score >= 90 { "A-" }
+    else if score >= 87 { "B+" }
+    else if score >= 83 { "B" }
+    else if score >= 80 { "B-" }
+    else if score >= 77 { "C+" }
+    else if score >= 73 { "C" }
+    else if score >= 70 { "C-" }
+    else if score >= 60 { "D" }
+    else { "F" }
+}
+
+priv fn percentile_i64(sorted: [i64], pct: u64) -> i64 {
+    if sorted.len == 0 { return 0 }
+    let idx = ((sorted.len - 1) * pct) / 100
+    sorted[idx]
+}
+
+@derive(Copy)
+priv struct TplStatAcc {
+    pages: i64
+    indexable: i64
+    errors: i64
+    words_sum: i64
+    ms_sum: i64
+    pr_sum: i64
+}
+
+/// Compute a 5-axis 0-100 Site Health & GEO Scorecard, latency percentiles, and template rollups.
+pub fn compute_scorecard(db_path: str) -> ScorecardReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let target = read_meta(mut db, "target")? ?? ""
+    let graph_usable = (read_meta(mut db, "graph_usable")? ?? "0") == "1"
+    let llms_str = read_meta(mut db, "llms_txt_status")? ?? "0"
+    let llms_status = std.num.parse_i64(llms_str) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    let pr_by_id = compute_pagerank_by_id(mut db)?
+
+    let rs_p = db.query(
+        "SELECT id, url_template, status, indexable, html_bytes, fetch_ms, word_count, readability_bps, tokens_est, has_schema, hsts, xcto, csp, mixed_content_count, heading_skipped, tables_count, lists_count, code_blocks, blockquotes_count FROM pages;"
+    )?
+    let n = rs_p.rows.len().to_i64()
+    let denom = if n > 0 { n } else { 1 }
+
+    let indexable_n: i64 = 0
+    let schema_n: i64 = 0
+    let hsts_n: i64 = 0
+    let xcto_n: i64 = 0
+    let csp_n: i64 = 0
+    let mixed_pages: i64 = 0
+    let structured_geo_pages: i64 = 0
+    let words_sum: i64 = 0
+    let tokens_sum: i64 = 0
+    let read_sum: i64 = 0
+    let read_cnt: i64 = 0
+    let ms_sum: i64 = 0
+    let latencies: Vec<i64> = []
+    let tpl_map: Map<str, TplStatAcc> = Map.new()
+
+    for r in rs_p.rows {
+        let pid = cell_i64(r, 0)
+        let tpl = cell_str(r, 1)
+        let st = cell_i64(r, 2)
+        let idx = cell_i64(r, 3) == 1
+        let fms = cell_i64(r, 5)
+        let wc = cell_i64(r, 6)
+        let rbps = cell_i64(r, 7)
+        let toks = cell_i64(r, 8)
+        let has_sc = cell_i64(r, 9) == 1
+        let has_hsts = cell_opt_str(r, 10) is .Some(_)
+        let xcto_v = cell_opt_str(r, 11)
+        let has_csp = cell_opt_str(r, 12) is .Some(_)
+        let mixed = cell_i64(r, 13)
+        let tables = cell_i64(r, 15)
+        let lists = cell_i64(r, 16)
+        let codes = cell_i64(r, 17)
+        let quotes = cell_i64(r, 18)
+
+        if idx {
+            indexable_n += 1
+            if has_sc { schema_n += 1 }
+            if tables > 0 || lists > 0 || codes > 0 || quotes > 0 { structured_geo_pages += 1 }
+        }
+        if has_hsts { hsts_n += 1 }
+        if xcto_v is .Some(xv) {
+            if ascii_lower(xv).contains("nosniff") { xcto_n += 1 }
+        }
+        if has_csp { csp_n += 1 }
+        if mixed > 0 { mixed_pages += 1 }
+        words_sum += wc
+        tokens_sum += toks
+        if rbps > 0 {
+            read_sum += rbps
+            read_cnt += 1
+        }
+        ms_sum += fms
+        latencies.push(fms)
+
+        let tacc = match tpl_map.lookup(tpl) {
+            .Some(prev) => prev,
+            .None => TplStatAcc { pages: 0, indexable: 0, errors: 0, words_sum: 0, ms_sum: 0, pr_sum: 0 },
+        }
+        tacc.pages += 1
+        if idx { tacc.indexable += 1 }
+        if st == 0 || st >= 400 { tacc.errors += 1 }
+        tacc.words_sum += wc
+        tacc.ms_sum += fms
+        tacc.pr_sum += pr_by_id.lookup(pid) ?? 0
+        tpl_map.insert(tpl, tacc)
+    }
+
+    latencies.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let p50 = percentile_i64(latencies.view_of(), 50)
+    let p95 = percentile_i64(latencies.view_of(), 95)
+    let p99 = percentile_i64(latencies.view_of(), 99)
+    let avg_ms = ms_sum / denom
+
+    let icounts: Map<str, i64> = Map.new()
+    let rs_i = db.query("SELECT code, count(*) FROM issues GROUP BY code;")?
+    for r in rs_i.rows {
+        icounts.insert(cell_str(r, 0), cell_i64(r, 1))
+    }
+
+    let rs_ai = db.query("SELECT bot_name, allowed_root FROM ai_bots;")?
+    let ai_total: i64 = 0
+    let ai_allowed: i64 = 0
+    for r in rs_ai.rows {
+        let bn = cell_str(r, 0)
+        if bn == "GPTBot" || bn == "OAI-SearchBot" || bn == "ClaudeBot" || bn == "PerplexityBot" {
+            ai_total += 1
+            if cell_i64(r, 1) == 1 { ai_allowed += 1 }
+        }
+    }
+    let llms_total: i64 = 0
+    let llms_broken: i64 = 0
+    if (try db.query("SELECT status FROM llms_links;")) is .Ok(rs_ll) {
+        llms_total = rs_ll.rows.len().to_i64()
+        for r in rs_ll.rows {
+            let st = cell_i64(r, 0)
+            if st == 0 || st >= 400 { llms_broken += 1 }
+        }
+    }
+
+    // 1. Crawlability (25%)
+    let c_5xx = icounts.lookup("http.5xx") ?? 0
+    let c_4xx = icounts.lookup("http.4xx") ?? 0
+    let c_fe = icounts.lookup("http.fetch_error") ?? 0
+    let c_loop = icounts.lookup("redirect.loop") ?? 0
+    let c_sm_no = icounts.lookup("robots.sitemap_noindex") ?? 0
+    let crawlability_score = clamp_score(100 - (((c_5xx * 180 + c_fe * 150 + c_4xx * 90 + c_sm_no * 100) / denom) + (c_loop * 15)))
+
+    // 2. Link Architecture & Canonicals (20%)
+    let c_broken_in = icounts.lookup("graph.broken_internal_link") ?? 0
+    let c_orphan = icounts.lookup("graph.orphan_page") ?? 0
+    let c_deep = icounts.lookup("graph.deep_page") ?? 0
+    let c_chain = icounts.lookup("redirect.chain") ?? 0
+    let c_can_bad = (icounts.lookup("canonical.non_200") ?? 0) + (icounts.lookup("canonical.chain") ?? 0)
+    let c_can_mis = icounts.lookup("canonical.mismatch") ?? 0
+    let architecture_score = clamp_score(100 - ((c_broken_in * 120 + c_can_bad * 140 + c_orphan * 45 + c_chain * 60 + c_deep * 25 + c_can_mis * 20) / denom))
+
+    // 3. On-Page & Content Quality (20%)
+    let c_no_title = icounts.lookup("meta.missing_title") ?? 0
+    let c_dup_title = icounts.lookup("meta.duplicate_title") ?? 0
+    let c_no_desc = icounts.lookup("meta.missing_description") ?? 0
+    let c_no_h1 = icounts.lookup("heading.missing_h1") ?? 0
+    let c_skip_h = icounts.lookup("heading.skipped_level") ?? 0
+    let c_thin = icounts.lookup("content.thin") ?? 0
+    let c_dup_ex = icounts.lookup("content.exact_duplicate") ?? 0
+    let c_alt = icounts.lookup("media.missing_alt") ?? 0
+    let c_og = icounts.lookup("social.missing_og") ?? 0
+    let onpage_score = clamp_score(100 - ((c_no_title * 180 + c_no_h1 * 90 + c_thin * 60 + c_dup_title * 80 + c_dup_ex * 100 + c_no_desc * 25 + c_skip_h * 15 + c_alt * 15 + c_og * 12) / denom))
+
+    // 4. GEO & AI-Search Readiness (20%)
+    let idx_denom = if indexable_n > 0 { indexable_n } else { 1 }
+    let schema_pct = (schema_n * 100) / idx_denom
+    let struct_pct = (structured_geo_pages * 100) / idx_denom
+    let bot_pts = if ai_total > 0 { (ai_allowed * 30) / ai_total } else { 30 }
+    let llms_pts: i64 = if llms_status >= 200 && llms_status < 300 {
+        if llms_broken == 0 { 20 } else { 12 }
+    } else {
+        0
+    }
+    let schema_pts = (schema_pct * 30) / 100
+    let struct_pts = (struct_pct * 20) / 100
+    let geo_pen = ((icounts.lookup("geo.invalid_jsonld") ?? 0) * 150 + (icounts.lookup("geo.js_only_content") ?? 0) * 120 + (icounts.lookup("geo.high_html_bloat") ?? 0) * 50) / denom
+    let geo_score = clamp_score(bot_pts + llms_pts + schema_pts + struct_pts - geo_pen)
+
+    // 5. Security & Performance (15%)
+    let sec_headers_pts = ((hsts_n * 18) + (xcto_n * 14) + (csp_n * 13)) / denom
+    let perf_pts: i64 = if p95 <= 500 { 40 }
+        else if p95 <= 1_000 { 34 }
+        else if p95 <= 2_000 { 26 }
+        else if p95 <= 4_000 { 16 }
+        else { 8 }
+    let clean_asset_pts = clamp_score(15 - ((mixed_pages * 45) / denom))
+    let bloat_pen = ((icounts.lookup("perf.large_html") ?? 0) * 60 + (icounts.lookup("perf.slow_page") ?? 0) * 50) / denom
+    let security_perf_score = clamp_score(sec_headers_pts + perf_pts + clean_asset_pts - bloat_pen)
+
+    let overall_score = clamp_score(
+        (crawlability_score * 25 + architecture_score * 20 + onpage_score * 20 + geo_score * 20 + security_perf_score * 15) / 100
+    )
+
+    let templates: Vec<TemplateSummary> = []
+    for tk in tpl_map.keys_view() {
+        if tpl_map.lookup(tk) is .Some(ta) {
+            let td = if ta.pages > 0 { ta.pages } else { 1 }
+            templates.push(TemplateSummary {
+                template: tk.clone(),
+                pages: ta.pages,
+                indexable_pages: ta.indexable,
+                error_pages: ta.errors,
+                avg_words: ta.words_sum / td,
+                avg_fetch_ms: ta.ms_sum / td,
+                pagerank_share_bp: ta.pr_sum,
+            })
+        }
+    }
+    templates.sort_by { a, b =>
+        if a.pages > b.pages { .Less }
+        else if a.pages < b.pages { .Greater }
+        else if a.pagerank_share_bp > b.pagerank_share_bp { .Less }
+        else { .Equal }
+    }
+    let tpl_cap = if templates.len() > 20 { 20 } else { templates.len() }
+
+    ScorecardReport {
+        target,
+        pages_crawled: n,
+        graph_usable,
+        overall_score,
+        grade: score_to_grade(overall_score),
+        crawlability_score,
+        architecture_score,
+        onpage_score,
+        geo_score,
+        security_perf_score,
+        indexable_pct: (indexable_n * 100) / denom,
+        schema_coverage_pct: schema_pct,
+        avg_word_count: words_sum / denom,
+        avg_tokens_est: tokens_sum / denom,
+        avg_readability_bps: if read_cnt > 0 { read_sum / read_cnt } else { 0 },
+        latency_avg_ms: avg_ms,
+        latency_p50_ms: p50,
+        latency_p95_ms: p95,
+        latency_p99_ms: p99,
+        ai_bots_allowed: ai_allowed,
+        ai_bots_total: ai_total,
+        llms_txt_status: llms_status,
+        llms_txt_links_total: llms_total,
+        llms_txt_links_broken: llms_broken,
+        templates: templates.slice(0, tpl_cap),
+    }
+}
+
+priv fn is_stopword(w: str) -> bool {
+    w.len() < 3 || w == "the" || w == "and" || w == "for" || w == "with" || w == "from" ||
+    w == "that" || w == "this" || w == "your" || w == "you" || w == "are" || w == "our" ||
+    w == "how" || w == "what" || w == "why" || w == "index" || w == "html" || w == "www" ||
+    w == "com" || w == "org" || w == "page" || w == "home" || w == "about" || w == "documentation"
+}
+
+priv fn extract_topic_tokens(url: str, title: Option<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let raw = "${url_path(url)} ${title ?? ""}"
+    let bytes: [u8] = raw
+    let cur = std.bytes.Bytes.new()
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            cur.push_byte(lb)
+        } else if !cur.is_empty() {
+            let w = cur.to_str() ?? ""
+            cur.clear()
+            if !is_stopword(w) && !seen.contains(w) && out.len() < 24 {
+                seen.insert(w.clone())
+                out.push(w)
+            }
+        }
+    }
+    if !cur.is_empty() {
+        let w = cur.to_str() ?? ""
+        if !is_stopword(w) && !seen.contains(w) && out.len() < 24 {
+            out.push(w)
+        }
+    }
+    out
+}
+
+priv struct LinkPageNode {
+    id: i64
+    url: str
+    top_dir: str
+    inbound: i64
+    depth: i64
+    pr_bp: i64
+    tokens: Vec<str>
+}
+
+/// Recommend high-ROI internal links from top-PageRank donor pages to topically related orphan/underlinked pages.
+/// When `no_page_text` is `true`, untrusted `<title>` text is excluded from topic tokens and reasons.
+pub fn compute_link_opportunities(
+    db_path: str,
+    limit: u64,
+    no_page_text: bool = false,
+) -> LinkOpsReport needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+
+    let target = read_meta(mut db, "target")? ?? ""
+    let pr_by_id = compute_pagerank_by_id(mut db)?
+
+    let rs_p = db.query("SELECT id, url, title, inbound_count, depth FROM pages WHERE indexable = 1 AND status >= 200 AND status < 300 ORDER BY id ASC;")?
+    let nodes: Vec<LinkPageNode> = []
+    for r in rs_p.rows {
+        let pid = cell_i64(r, 0)
+        let u = cell_str(r, 1)
+        let t: Option<str> = if no_page_text { .None } else { cell_opt_str(r, 2) }
+        let segs = url_path_segments(u)
+        let top_dir = if segs.is_empty() { "/" } else { segs[0].clone() }
+        nodes.push(LinkPageNode {
+            id: pid,
+            url: u.clone(),
+            top_dir,
+            inbound: cell_i64(r, 3),
+            depth: cell_i64(r, 4),
+            pr_bp: pr_by_id.lookup(pid) ?? 0,
+            tokens: extract_topic_tokens(u, t),
+        })
+    }
+
+    let existing_edges: Set<str> = Set.new()
+    let rs_e = db.query("SELECT src_id, dst_id FROM edges WHERE direction = 'internal' AND dst_id IS NOT NULL;")?
+    for r in rs_e.rows {
+        existing_edges.insert("${cell_i64(r, 0)}->${cell_i64(r, 1)}")
+    }
+
+    let donors = [nd.clone() for nd in nodes]
+    donors.sort_by { a, b =>
+        if a.pr_bp > b.pr_bp { .Less } else if a.pr_bp < b.pr_bp { .Greater } else { .Equal }
+    }
+    let donor_cap = if donors.len() > 60 { 60 } else { donors.len() }
+    let top_donors = donors.slice(0, donor_cap)
+
+    let targets = [nd.clone() for nd in nodes if nd.depth > 0 && (nd.inbound <= 2 || nd.depth >= 3)]
+    let underlinked_total = targets.len().to_i64()
+    targets.sort_by { a, b =>
+        if a.inbound < b.inbound { .Less }
+        else if a.inbound > b.inbound { .Greater }
+        else if a.depth > b.depth { .Less }
+        else { .Equal }
+    }
+    let tgt_cap = if targets.len() > 100 { 100 } else { targets.len() }
+    let cand_targets = targets.slice(0, tgt_cap)
+
+    let ops: Vec<LinkOpportunity> = []
+    for tgt in cand_targets {
+        let best_score: i64 = 0
+        let best_donor_idx: Option<u64> = .None
+        let best_shared: Vec<str> = []
+
+        for di in 0..top_donors.len() {
+            let d = top_donors[di]
+            if d.id == tgt.id { continue }
+            if existing_edges.contains("${d.id}->${tgt.id}") { continue }
+
+            let shared: Vec<str> = []
+            for tt in tgt.tokens {
+                if d.tokens.contains(tt) && shared.len() < 6 {
+                    shared.push(tt.clone())
+                }
+            }
+            let same_dir_bonus: i64 = if d.top_dir == tgt.top_dir && tgt.top_dir != "/" { 15 } else { 0 }
+            if shared.is_empty() && same_dir_bonus == 0 && d.depth > 0 { continue }
+
+            let topical = (shared.len().to_i64() * 25) + same_dir_bonus
+            let pr_factor = if d.pr_bp < 10 { 10 } else if d.pr_bp > 500 { 500 } else { d.pr_bp }
+            let urgency: i64 = if tgt.inbound == 0 { 200 } else if tgt.inbound == 1 { 150 } else { 110 }
+            let sc = ((topical + 10) * pr_factor * urgency) / 10_000
+            if sc > best_score {
+                best_score = sc
+                best_donor_idx = .Some(di)
+                best_shared = shared
+            }
+        }
+
+        if best_donor_idx is .Some(bdi) {
+            let d = top_donors[bdi]
+            let status_desc = if tgt.inbound == 0 {
+                "orphan page (0 inbound links)"
+            } else if tgt.depth >= 4 {
+                "deep page (depth ${tgt.depth}, ${tgt.inbound} inbound)"
+            } else {
+                "underlinked page (${tgt.inbound} inbound)"
+            }
+            let emitted_shared: Vec<str> = if no_page_text { [] } else { best_shared.clone() }
+            let reason = if no_page_text || best_shared.is_empty() {
+                "Link from high-PageRank hub (pr=${d.pr_bp}bp) in same section to rescue $status_desc"
+            } else {
+                "Topical overlap [${std.text.join(best_shared, ", ")}] from high-PageRank donor (pr=${d.pr_bp}bp) to boost $status_desc"
+            }
+            ops.push(LinkOpportunity {
+                score: best_score,
+                donor_url: d.url.clone(),
+                target_url: tgt.url.clone(),
+                donor_pagerank_bp: d.pr_bp,
+                target_inbound: tgt.inbound,
+                target_depth: tgt.depth,
+                shared_terms: emitted_shared,
+                reason,
+            })
+        }
+    }
+
+    ops.sort_by { a, b =>
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else if a.target_inbound < b.target_inbound { .Less }
+        else { .Equal }
+    }
+    let cap = if limit > 0 && limit < ops.len() { limit } else { ops.len() }
+
+    LinkOpsReport {
+        target,
+        pages_crawled: nodes.len().to_i64(),
+        underlinked_candidates: underlinked_total,
+        opportunities: ops.slice(0, cap),
+    }
+}

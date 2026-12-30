@@ -1,0 +1,835 @@
+/// Optional post-crawl enrichment engine (`bleedingfrog enrich <DB>`):
+/// joins Google PageSpeed Insights v5 / CrUX field CWV, Google Search Console (API or CSV),
+/// Google Analytics 4 (API or CSV), and Ahrefs (API or CSV) into `page_enrichments`,
+/// emits Core Web Vitals issues (`cwv.poor_lcp`, `cwv.poor_inp`, `cwv.poor_cls`), and
+/// powers traffic/backlink-weighted root-cause triage.
+namespace bleedingfrog
+
+/// Configuration controlling which enrichment sources run against a crawl database.
+pub struct EnrichConfig {
+    pub run_psi: bool = false
+    pub psi_api_key: Option<str> = .None
+    pub psi_strategy: str = "mobile"
+    pub psi_limit: u64 = 20
+    pub gsc_site: Option<str> = .None
+    pub gsc_token: Option<str> = .None
+    pub gsc_csv: Option<str> = .None
+    pub ga4_property: Option<str> = .None
+    pub ga4_token: Option<str> = .None
+    pub ga4_csv: Option<str> = .None
+    pub ahrefs_target: Option<str> = .None
+    pub ahrefs_token: Option<str> = .None
+    pub ahrefs_csv: Option<str> = .None
+    pub days: u64 = 28
+    pub timeout_ms: u64 = 25_000
+}
+
+/// Populate missing API tokens in `config` from standard environment variables
+/// (`PSI_API_KEY`, `GSC_ACCESS_TOKEN`, `GA4_ACCESS_TOKEN`, `AHREFS_API_KEY`).
+pub fn apply_enrich_env_defaults(mut config: EnrichConfig) needs { std.sys.Env } {
+    if config.psi_api_key is .None { config.psi_api_key = std.sys.Env.var("PSI_API_KEY") }
+    if config.gsc_token is .None { config.gsc_token = std.sys.Env.var("GSC_ACCESS_TOKEN") }
+    if config.ga4_token is .None { config.ga4_token = std.sys.Env.var("GA4_ACCESS_TOKEN") }
+    if config.ahrefs_token is .None { config.ahrefs_token = std.sys.Env.var("AHREFS_API_KEY") }
+}
+
+/// Summary returned by [[enrich_crawl_db]] and `bleedingfrog_enrich`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct EnrichSummary {
+    pub db_path: str
+    pub pages_enriched: u64
+    pub psi_pages: u64
+    pub gsc_matched: u64
+    pub ga4_matched: u64
+    pub ahrefs_matched: u64
+    pub cwv_issues_added: u64
+    pub warnings: Vec<str>
+}
+
+priv fn url_encode_query_value(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 15).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_num_i64(raw: str) -> Option<i64> {
+    let cleaned = raw.trim().replace(",", "").replace("%", "")
+    if cleaned.is_empty() { return .None }
+    let as_int: Option<i64> = try std.num.parse_i64(cleaned)
+    if as_int is .Some(v) { return .Some(v) }
+    let as_flt: Option<f64> = try std.num.parse_f64(cleaned)
+    match as_flt {
+        .Some(f) => .Some(f.to_i64()),
+        .None => .None,
+    }
+}
+
+priv fn parse_num_f64(raw: str) -> Option<f64> {
+    let cleaned = raw.trim().replace(",", "").replace("%", "")
+    if cleaned.is_empty() { return .None }
+    let as_flt: Option<f64> = try std.num.parse_f64(cleaned)
+    if as_flt is .Some(f) { return .Some(f) }
+    let as_int: Option<i64> = try std.num.parse_i64(cleaned)
+    match as_int {
+        .Some(v) => .Some(v.to_f64()),
+        .None => .None,
+    }
+}
+
+priv fn parse_rate_bp(raw: str) -> Option<i64> {
+    let f = parse_num_f64(raw) ?? return .None
+    let bp = if raw.contains("%") { (f * 100.0 + 0.5).to_i64() } else { (f * 10_000.0 + 0.5).to_i64() }
+    .Some(bp)
+}
+
+priv fn json_as_f64(val: std.json.Value) -> Option<f64> {
+    if val.as_f64() is .Some(f) { return .Some(f) }
+    if val.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+    match val {
+        .Str { value: s } => parse_num_f64(s),
+        _ => .None,
+    }
+}
+
+priv fn parse_csv_rows(text: str) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let bytes: [u8] = text
+    let pos: u64 = 0
+    let line_no: u64 = 1
+    let opts = csv.Options.rfc4180()
+    let rec = csv.OwnedRecord.new()
+    while pos < bytes.len {
+        let step_opt: Option<Option<csv.Row>> = try csv.parse_record(bytes, pos, opts, line_no, mut rec)
+        match step_opt {
+            .Some(.Some(row_info)) => {
+                if row_info.next <= pos { break }
+                pos = row_info.next
+                line_no = row_info.line
+                if rec.len() == 0 { continue }
+                let cols: Vec<str> = []
+                for c in 0..rec.len() {
+                    let fbytes = rec.field(c)
+                    let fstr = std.text.from_utf8_slice(fbytes) ?? ""
+                    cols.push(fstr.trim())
+                }
+                rows.push(cols)
+            },
+            _ => break,
+        }
+    }
+    rows
+}
+
+priv const MAX_ENRICH_CSV_BYTES: u64 = 67_108_864
+
+priv fn read_csv_file_rows(
+    csv_path: str,
+    label: str,
+    mut warnings: Vec<str>,
+) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(csv_path, MAX_ENRICH_CSV_BYTES) catch {
+        std.sys.IoError { .. } => {
+            warnings.push("${label}: failed to read regular file '$csv_path' (or exceeded 64 MB limit)")
+            return []
+        }
+    }
+    let text = raw.to_str() catch {
+        std.Malformed { .. } => {
+            warnings.push("${label}: invalid UTF-8 in '$csv_path'")
+            return []
+        }
+    }
+    parse_csv_rows(text)
+}
+
+priv fn find_header_col(headers: [str], candidates: [str]) -> Option<u64> {
+    for i in 0..headers.len {
+        let h = ascii_lower(headers[i].trim())
+        for cand in candidates {
+            if h == cand || h.contains(cand) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn add_source_tag(existing: str, tag: str) -> str {
+    if existing.is_empty() { return tag.clone() }
+    for p in existing.split(",") {
+        if p == tag { return existing.clone() }
+    }
+    "${existing},${tag}"
+}
+
+priv fn json_nested_score_100(root: std.json.Value, cat: str) -> Option<i64> {
+    let lhr = json_field(root, "lighthouseResult") ?? return .None
+    let cats = json_field(lhr, "categories") ?? return .None
+    let obj = json_field(cats, cat) ?? return .None
+    let sc = json_field(obj, "score") ?? return .None
+    let f = json_as_f64(sc) ?? return .None
+    .Some((f * 100.0 + 0.5).to_i64())
+}
+
+priv fn json_crux_percentile(root: std.json.Value, metric_key: str) -> Option<i64> {
+    let le = json_field(root, "loadingExperience") ?? return .None
+    let metrics = json_field(le, "metrics") ?? return .None
+    let m = json_field(metrics, metric_key) ?? return .None
+    let p = json_field(m, "percentile") ?? return .None
+    json_as_i64(p)
+}
+
+priv fn json_lab_audit_numeric(root: std.json.Value, audit_key: str) -> Option<f64> {
+    let lhr = json_field(root, "lighthouseResult") ?? return .None
+    let audits = json_field(lhr, "audits") ?? return .None
+    let a = json_field(audits, audit_key) ?? return .None
+    let nv = json_field(a, "numericValue") ?? return .None
+    json_as_f64(nv)
+}
+
+/// Apply parsed Google PageSpeed Insights v5 JSON into a [[PageEnrichmentRecord]].
+pub fn apply_psi_json_to_record(mut rec: PageEnrichmentRecord, raw_json: str, strategy: str) -> bool {
+    let root = std.json.decode<std.json.Value>(raw_json) catch { std.json.Bad { .. } => return false }
+    let perf = json_nested_score_100(root, "performance")
+    let seo = json_nested_score_100(root, "seo")
+    let a11y = json_nested_score_100(root, "accessibility")
+    let bp = json_nested_score_100(root, "best-practices")
+
+    let crux_lcp = json_crux_percentile(root, "LARGEST_CONTENTFUL_PAINT_MS")
+    let crux_inp = json_crux_percentile(root, "INTERACTION_TO_NEXT_PAINT")
+    // CrUX API returns CLS percentile scaled x100 (e.g. 12 => 0.12); normalize to x1000 (120).
+    let crux_cls: Option<i64> = match json_crux_percentile(root, "CUMULATIVE_LAYOUT_SHIFT_SCORE") {
+        .Some(v) => .Some(v * 10),
+        .None => .None,
+    }
+
+    let lab_lcp: Option<i64> = match json_lab_audit_numeric(root, "largest-contentful-paint") { .Some(f) => .Some(f.to_i64()), .None => .None }
+    let lab_fcp: Option<i64> = match json_lab_audit_numeric(root, "first-contentful-paint") { .Some(f) => .Some(f.to_i64()), .None => .None }
+    let lab_tbt: Option<i64> = match json_lab_audit_numeric(root, "total-blocking-time") { .Some(f) => .Some(f.to_i64()), .None => .None }
+    let lab_cls: Option<i64> = match json_lab_audit_numeric(root, "cumulative-layout-shift") { .Some(f) => .Some((f * 1000.0 + 0.5).to_i64()), .None => .None }
+
+    if perf is .None && crux_lcp is .None && lab_lcp is .None { return false }
+    rec.psi_strategy = .Some(strategy.clone())
+    rec.psi_perf_score = perf
+    rec.psi_seo_score = seo
+    rec.psi_a11y_score = a11y
+    rec.psi_bp_score = bp
+    rec.crux_lcp_ms = crux_lcp
+    rec.crux_inp_ms = crux_inp
+    rec.crux_cls_x1000 = crux_cls
+    rec.lab_lcp_ms = lab_lcp
+    rec.lab_fcp_ms = lab_fcp
+    rec.lab_tbt_ms = lab_tbt
+    rec.lab_cls_x1000 = lab_cls
+    rec.sources_csv = add_source_tag(rec.sources_csv, "psi")
+    true
+}
+
+priv fn make_api_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    let ms = if timeout_ms == 0 { 25_000 } else { timeout_ms }
+    http.ClientTimeout {
+        connect_ms: if ms < 10_000 { ms } else { 10_000 },
+        headers_ms: ms,
+        idle_ms: ms,
+        total_ms: ms,
+    }
+}
+
+priv fn format_ymd_utc(unix_secs: i64) -> str {
+    let z = (unix_secs / 86_400) + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let yr = y + (if m <= 2 { 1 } else { 0 })
+    let ms = if m < 10 { "0$m" } else { "$m" }
+    let ds = if d < 10 { "0$d" } else { "$d" }
+    "${yr}-${ms}-${ds}"
+}
+
+priv fn load_existing_enrichments(
+    mut db: bsqlite.Database,
+) -> Map<i64, PageEnrichmentRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Map<i64, PageEnrichmentRecord> = Map.new()
+    let rs = db.query(
+        "SELECT page_id, url, psi_strategy, psi_perf_score, psi_seo_score, psi_a11y_score, psi_bp_score, crux_lcp_ms, crux_inp_ms, crux_cls_x1000, lab_lcp_ms, lab_fcp_ms, lab_tbt_ms, lab_cls_x1000, gsc_clicks, gsc_impressions, gsc_ctr_bp, gsc_position_x100, ga4_sessions, ga4_views, ga4_conversions, ga4_bounce_bp, ahrefs_url_rating, ahrefs_ref_domains, ahrefs_backlinks, ahrefs_org_traffic, sources_csv, updated_at_ns FROM page_enrichments;"
+    )?
+    for r in rs.rows {
+        let pid = cell_i64(r, 0)
+        out.insert(pid, PageEnrichmentRecord {
+            page_id: pid,
+            url: cell_str(r, 1),
+            psi_strategy: cell_opt_str(r, 2),
+            psi_perf_score: cell_opt_i64(r, 3),
+            psi_seo_score: cell_opt_i64(r, 4),
+            psi_a11y_score: cell_opt_i64(r, 5),
+            psi_bp_score: cell_opt_i64(r, 6),
+            crux_lcp_ms: cell_opt_i64(r, 7),
+            crux_inp_ms: cell_opt_i64(r, 8),
+            crux_cls_x1000: cell_opt_i64(r, 9),
+            lab_lcp_ms: cell_opt_i64(r, 10),
+            lab_fcp_ms: cell_opt_i64(r, 11),
+            lab_tbt_ms: cell_opt_i64(r, 12),
+            lab_cls_x1000: cell_opt_i64(r, 13),
+            gsc_clicks: cell_opt_i64(r, 14),
+            gsc_impressions: cell_opt_i64(r, 15),
+            gsc_ctr_bp: cell_opt_i64(r, 16),
+            gsc_position_x100: cell_opt_i64(r, 17),
+            ga4_sessions: cell_opt_i64(r, 18),
+            ga4_views: cell_opt_i64(r, 19),
+            ga4_conversions: cell_opt_i64(r, 20),
+            ga4_bounce_bp: cell_opt_i64(r, 21),
+            ahrefs_url_rating: cell_opt_i64(r, 22),
+            ahrefs_ref_domains: cell_opt_i64(r, 23),
+            ahrefs_backlinks: cell_opt_i64(r, 24),
+            ahrefs_org_traffic: cell_opt_i64(r, 25),
+            sources_csv: cell_str(r, 26),
+            updated_at_ns: cell_i64(r, 27),
+        })
+    }
+    out
+}
+
+priv fn upsert_enrichment(
+    mut map: Map<i64, PageEnrichmentRecord>,
+    pid: i64,
+    url: str,
+) -> PageEnrichmentRecord {
+    match map.lookup(pid) {
+        .Some(r) => r,
+        .None => PageEnrichmentRecord { page_id: pid, url: url.clone() },
+    }
+}
+
+priv fn attach_bearer(move request: http.ClientRequest, token: str) -> http.ClientRequest {
+    let with_auth: Option<http.ClientRequest> = try request.clone().with_bearer(token)
+    match with_auth {
+        .Some(updated) => updated,
+        .None => request,
+    }
+}
+
+priv fn enrich_from_psi(
+    ranked_candidates: [(i64, str, i64)],
+    config: EnrichConfig,
+    strat: str,
+    timeout: http.ClientTimeout,
+    now_ns: i64,
+    mut records: Map<i64, PageEnrichmentRecord>,
+    mut warnings: Vec<str>,
+) -> u64 needs { http.Client } {
+    if !config.run_psi { return 0 }
+    let limit = if config.psi_limit == 0 { 20 } else { config.psi_limit }
+    let cap = if limit < ranked_candidates.len { limit } else { ranked_candidates.len }
+    let matched: u64 = 0
+    for i in 0..cap {
+        let (pid, target_u, _) = ranked_candidates[i]
+        let enc_u = url_encode_query_value(target_u)
+        let api_url = "https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url=${enc_u}&strategy=${strat}&category=performance&category=seo&category=accessibility&category=best-practices"
+        let req = http.ClientRequest.get(api_url).with_timeout(timeout).with_max_response_bytes(4_194_304)
+        if config.psi_api_key is .Some(k) {
+            if !k.is_empty() {
+                let with_key: Option<http.ClientRequest> = try req.clone().with_header("X-Goog-Api-Key", k)
+                if with_key is .Some(updated) { req = updated }
+            }
+        }
+        match try http.Client.execute(req) {
+            .Ok(resp) => {
+                if resp.status >= 200 && resp.status < 300 {
+                    let txt = std.text.from_utf8_slice(resp.bytes()) ?? ""
+                    let rec = upsert_enrichment(mut records, pid, target_u)
+                    if apply_psi_json_to_record(mut rec, txt, strat) {
+                        rec.updated_at_ns = now_ns
+                        records.insert(pid, rec)
+                        matched += 1
+                    } else {
+                        warnings.push("psi: unparseable response for $target_u")
+                    }
+                } else {
+                    warnings.push("psi: HTTP ${resp.status} for $target_u")
+                }
+            },
+            .Err(err) => warnings.push("psi: ${format_client_error(err)} for $target_u"),
+        }
+    }
+    matched
+}
+
+priv fn enrich_from_gsc_api(
+    site_prop: str,
+    token_opt: Option<str>,
+    days: u64,
+    timeout: http.ClientTimeout,
+    now_ns: i64,
+    url_to_pid: Map<str, (i64, str)>,
+    mut records: Map<i64, PageEnrichmentRecord>,
+    mut warnings: Vec<str>,
+) -> u64 needs { http.Client } {
+    let tok = match token_opt {
+        .Some(t) => t,
+        .None => {
+            warnings.push("gsc: --gsc-site requires --gsc-token (or GSC_ACCESS_TOKEN)")
+            return 0
+        },
+    }
+    let clamped_days: u64 = if days == 0 { 28 } else if days > 3650 { 3650 } else { days }
+    let end_secs = (now_ns / 1_000_000_000i64) - (2 * 86_400)
+    let start_secs = end_secs - (clamped_days.to_i64() * 86_400)
+    let body = "{\"startDate\":\"${format_ymd_utc(start_secs)}\",\"endDate\":\"${format_ymd_utc(end_secs)}\",\"dimensions\":[\"page\"],\"rowLimit\":25000}"
+    let api_url = "https://www.googleapis.com/webmasters/v3/sites/${url_encode_query_value(site_prop)}/searchAnalytics/query"
+    let req = attach_bearer(
+        http.ClientRequest.post(api_url).with_timeout(timeout).with_max_response_bytes(16_777_216).with_json_body(body),
+        tok,
+    )
+    let matched: u64 = 0
+    match try http.Client.execute(req) {
+        .Ok(resp) => {
+            if resp.status < 200 || resp.status >= 300 {
+                warnings.push("gsc: HTTP ${resp.status}")
+                return 0
+            }
+            let txt = std.text.from_utf8_slice(resp.bytes()) ?? ""
+            if (try std.json.decode<std.json.Value>(txt)) is .Ok(root) {
+                if json_field(root, "rows") is .Some(.List { items }) {
+                    for row_i in 0..items.len() {
+                        let row = items[row_i]
+                        let page_url = match json_field(row, "keys") {
+                            .Some(.List { items: ks }) => if ks.len() > 0 { json_as_str(ks[0]) ?? "" } else { "" },
+                            _ => "",
+                        }
+                        let norm_u = normalize_url(page_url, .Tracking) ?? page_url.clone()
+                        if url_to_pid.lookup(norm_u) is .Some((pid, canonical_u)) {
+                            let rec = upsert_enrichment(mut records, pid, canonical_u)
+                            if json_field(row, "clicks") is .Some(v) { if json_as_f64(v) is .Some(f) { rec.gsc_clicks = .Some((f + 0.5).to_i64()) } }
+                            if json_field(row, "impressions") is .Some(v) { if json_as_f64(v) is .Some(f) { rec.gsc_impressions = .Some((f + 0.5).to_i64()) } }
+                            if json_field(row, "ctr") is .Some(v) { if json_as_f64(v) is .Some(f) { rec.gsc_ctr_bp = .Some((f * 10_000.0 + 0.5).to_i64()) } }
+                            if json_field(row, "position") is .Some(v) { if json_as_f64(v) is .Some(f) { rec.gsc_position_x100 = .Some((f * 100.0 + 0.5).to_i64()) } }
+                            rec.sources_csv = add_source_tag(rec.sources_csv, "gsc")
+                            rec.updated_at_ns = now_ns
+                            records.insert(pid, rec)
+                            matched += 1
+                        }
+                    }
+                }
+            }
+        },
+        .Err(err) => warnings.push("gsc: ${format_client_error(err)}"),
+    }
+    matched
+}
+
+priv fn enrich_from_gsc_csv(
+    csv_path: str,
+    now_ns: i64,
+    url_to_pid: Map<str, (i64, str)>,
+    mut records: Map<i64, PageEnrichmentRecord>,
+    mut warnings: Vec<str>,
+) -> u64 needs { std.sys.Fs } {
+    let rows = read_csv_file_rows(csv_path, "gsc-csv", mut warnings)
+    if rows.len() <= 1 { return 0 }
+    let hdr = rows[0].view_of()
+    let c_url = find_header_col(hdr, ["top pages", "page", "url"]) ?? 0
+    let c_clicks = find_header_col(hdr, ["clicks"])
+    let c_impr = find_header_col(hdr, ["impressions"])
+    let c_ctr = find_header_col(hdr, ["ctr"])
+    let c_pos = find_header_col(hdr, ["position"])
+    let matched: u64 = 0
+    for r_i in 1..rows.len() {
+        let row = rows[r_i]
+        if c_url >= row.len() { continue }
+        let raw_u = row[c_url]
+        let norm_u = normalize_url(raw_u, .Tracking) ?? raw_u.clone()
+        if url_to_pid.lookup(norm_u) is .Some((pid, canonical_u)) {
+            let rec = upsert_enrichment(mut records, pid, canonical_u)
+            if c_clicks is .Some(ci) { if ci < row.len() { rec.gsc_clicks = parse_num_i64(row[ci]) } }
+            if c_impr is .Some(ci) { if ci < row.len() { rec.gsc_impressions = parse_num_i64(row[ci]) } }
+            if c_ctr is .Some(ci) { if ci < row.len() { rec.gsc_ctr_bp = parse_rate_bp(row[ci]) } }
+            if c_pos is .Some(ci) {
+                if ci < row.len() {
+                    if parse_num_f64(row[ci]) is .Some(f) { rec.gsc_position_x100 = .Some((f * 100.0 + 0.5).to_i64()) }
+                }
+            }
+            rec.sources_csv = add_source_tag(rec.sources_csv, "gsc")
+            rec.updated_at_ns = now_ns
+            records.insert(pid, rec)
+            matched += 1
+        }
+    }
+    matched
+}
+
+priv fn enrich_from_ga4_api(
+    prop_id: str,
+    token_opt: Option<str>,
+    days: u64,
+    timeout: http.ClientTimeout,
+    now_ns: i64,
+    path_to_pid: Map<str, (i64, str)>,
+    mut records: Map<i64, PageEnrichmentRecord>,
+    mut warnings: Vec<str>,
+) -> u64 needs { http.Client } {
+    let tok = match token_opt {
+        .Some(t) => t,
+        .None => {
+            warnings.push("ga4: --ga4-property requires --ga4-token (or GA4_ACCESS_TOKEN)")
+            return 0
+        },
+    }
+    let clamped_days: u64 = if days == 0 { 28 } else if days > 3650 { 3650 } else { days }
+    let body = "{\"dateRanges\":[{\"startDate\":\"${clamped_days}daysAgo\",\"endDate\":\"today\"}],\"dimensions\":[{\"name\":\"pagePath\"}],\"metrics\":[{\"name\":\"sessions\"},{\"name\":\"screenPageViews\"},{\"name\":\"conversions\"},{\"name\":\"bounceRate\"}],\"limit\":25000}"
+    let api_url = "https://analyticsdata.googleapis.com/v1beta/properties/${url_encode_query_value(prop_id)}:runReport"
+    let req = attach_bearer(
+        http.ClientRequest.post(api_url).with_timeout(timeout).with_max_response_bytes(16_777_216).with_json_body(body),
+        tok,
+    )
+    let matched: u64 = 0
+    match try http.Client.execute(req) {
+        .Ok(resp) => {
+            if resp.status < 200 || resp.status >= 300 {
+                warnings.push("ga4: HTTP ${resp.status}")
+                return 0
+            }
+            let txt = std.text.from_utf8_slice(resp.bytes()) ?? ""
+            if (try std.json.decode<std.json.Value>(txt)) is .Ok(root) {
+                if json_field(root, "rows") is .Some(.List { items }) {
+                    for row_i in 0..items.len() {
+                        let row = items[row_i]
+                        let ppath = match json_field(row, "dimensionValues") {
+                            .Some(.List { items: dv }) => if dv.len() > 0 {
+                                match json_field(dv[0], "value") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+                            } else { "" },
+                            _ => "",
+                        }
+                        if path_to_pid.lookup(ppath) is .Some((pid, canonical_u)) {
+                            let rec = upsert_enrichment(mut records, pid, canonical_u)
+                            if json_field(row, "metricValues") is .Some(.List { items: mv }) {
+                                if mv.len() > 0 { if json_field(mv[0], "value") is .Some(v) { if json_as_f64(v) is .Some(f) { rec.ga4_sessions = .Some((f + 0.5).to_i64()) } } }
+                                if mv.len() > 1 { if json_field(mv[1], "value") is .Some(v) { if json_as_f64(v) is .Some(f) { rec.ga4_views = .Some((f + 0.5).to_i64()) } } }
+                                if mv.len() > 2 { if json_field(mv[2], "value") is .Some(v) { if json_as_f64(v) is .Some(f) { rec.ga4_conversions = .Some((f + 0.5).to_i64()) } } }
+                                if mv.len() > 3 { if json_field(mv[3], "value") is .Some(v) { if json_as_f64(v) is .Some(f) { rec.ga4_bounce_bp = .Some((f * 10_000.0 + 0.5).to_i64()) } } }
+                            }
+                            rec.sources_csv = add_source_tag(rec.sources_csv, "ga4")
+                            rec.updated_at_ns = now_ns
+                            records.insert(pid, rec)
+                            matched += 1
+                        }
+                    }
+                }
+            }
+        },
+        .Err(err) => warnings.push("ga4: ${format_client_error(err)}"),
+    }
+    matched
+}
+
+priv fn enrich_from_ga4_csv(
+    csv_path: str,
+    now_ns: i64,
+    url_to_pid: Map<str, (i64, str)>,
+    path_to_pid: Map<str, (i64, str)>,
+    mut records: Map<i64, PageEnrichmentRecord>,
+    mut warnings: Vec<str>,
+) -> u64 needs { std.sys.Fs } {
+    let rows = read_csv_file_rows(csv_path, "ga4-csv", mut warnings)
+    if rows.len() <= 1 { return 0 }
+    let hdr = rows[0].view_of()
+    let c_path = find_header_col(hdr, ["page path", "path", "url"]) ?? 0
+    let c_sess = find_header_col(hdr, ["sessions"])
+    let c_views = find_header_col(hdr, ["views"])
+    let c_conv = find_header_col(hdr, ["conversions", "key events"])
+    let c_bounce = find_header_col(hdr, ["bounce"])
+    let matched: u64 = 0
+    for r_i in 1..rows.len() {
+        let row = rows[r_i]
+        if c_path >= row.len() { continue }
+        let key = row[c_path]
+        let found: Option<(i64, str)> = match path_to_pid.lookup(key) {
+            .Some(p) => .Some(p),
+            .None => url_to_pid.lookup(normalize_url(key, .Tracking) ?? key.clone()),
+        }
+        if found is .Some((pid, canonical_u)) {
+            let rec = upsert_enrichment(mut records, pid, canonical_u)
+            if c_sess is .Some(ci) { if ci < row.len() { rec.ga4_sessions = parse_num_i64(row[ci]) } }
+            if c_views is .Some(ci) { if ci < row.len() { rec.ga4_views = parse_num_i64(row[ci]) } }
+            if c_conv is .Some(ci) { if ci < row.len() { rec.ga4_conversions = parse_num_i64(row[ci]) } }
+            if c_bounce is .Some(ci) { if ci < row.len() { rec.ga4_bounce_bp = parse_rate_bp(row[ci]) } }
+            rec.sources_csv = add_source_tag(rec.sources_csv, "ga4")
+            rec.updated_at_ns = now_ns
+            records.insert(pid, rec)
+            matched += 1
+        }
+    }
+    matched
+}
+
+priv fn enrich_from_ahrefs_api(
+    target_dom: str,
+    token_opt: Option<str>,
+    timeout: http.ClientTimeout,
+    now_ns: i64,
+    url_to_pid: Map<str, (i64, str)>,
+    mut records: Map<i64, PageEnrichmentRecord>,
+    mut warnings: Vec<str>,
+) -> u64 needs { http.Client } {
+    let tok = match token_opt {
+        .Some(t) => t,
+        .None => {
+            warnings.push("ahrefs: --ahrefs-target requires --ahrefs-token (or AHREFS_API_KEY)")
+            return 0
+        },
+    }
+    let api_url = "https://api.ahrefs.com/v3/site-explorer/top-pages?target=${url_encode_query_value(target_dom)}&select=url,url_rating,refdomains,backlinks,sum_traffic&limit=5000"
+    let req = attach_bearer(
+        http.ClientRequest.get(api_url).with_timeout(timeout).with_max_response_bytes(16_777_216),
+        tok,
+    )
+    let matched: u64 = 0
+    match try http.Client.execute(req) {
+        .Ok(resp) => {
+            if resp.status < 200 || resp.status >= 300 {
+                warnings.push("ahrefs: HTTP ${resp.status}")
+                return 0
+            }
+            let txt = std.text.from_utf8_slice(resp.bytes()) ?? ""
+            if (try std.json.decode<std.json.Value>(txt)) is .Ok(root) {
+                if json_field(root, "pages") is .Some(.List { items }) {
+                    for row_i in 0..items.len() {
+                        let row = items[row_i]
+                        let u = match json_field(row, "url") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+                        let norm_u = normalize_url(u, .Tracking) ?? u.clone()
+                        if url_to_pid.lookup(norm_u) is .Some((pid, canonical_u)) {
+                            let rec = upsert_enrichment(mut records, pid, canonical_u)
+                            if json_field(row, "url_rating") is .Some(v) { if json_as_f64(v) is .Some(f) { rec.ahrefs_url_rating = .Some((f + 0.5).to_i64()) } }
+                            if json_field(row, "refdomains") is .Some(v) { rec.ahrefs_ref_domains = json_as_i64(v) }
+                            if json_field(row, "backlinks") is .Some(v) { rec.ahrefs_backlinks = json_as_i64(v) }
+                            if json_field(row, "sum_traffic") is .Some(v) { rec.ahrefs_org_traffic = json_as_i64(v) }
+                            rec.sources_csv = add_source_tag(rec.sources_csv, "ahrefs")
+                            rec.updated_at_ns = now_ns
+                            records.insert(pid, rec)
+                            matched += 1
+                        }
+                    }
+                }
+            }
+        },
+        .Err(err) => warnings.push("ahrefs: ${format_client_error(err)}"),
+    }
+    matched
+}
+
+priv fn enrich_from_ahrefs_csv(
+    csv_path: str,
+    now_ns: i64,
+    url_to_pid: Map<str, (i64, str)>,
+    mut records: Map<i64, PageEnrichmentRecord>,
+    mut warnings: Vec<str>,
+) -> u64 needs { std.sys.Fs } {
+    let rows = read_csv_file_rows(csv_path, "ahrefs-csv", mut warnings)
+    if rows.len() <= 1 { return 0 }
+    let hdr = rows[0].view_of()
+    let c_url = find_header_col(hdr, ["target url", "url"]) ?? 0
+    let c_ur = find_header_col(hdr, ["url rating", "ur"])
+    let c_rd = find_header_col(hdr, ["referring domains", "ref. domains", "refdomains"])
+    let c_bl = find_header_col(hdr, ["backlinks", "links to target"])
+    let c_tr = find_header_col(hdr, ["organic traffic", "traffic"])
+    let matched: u64 = 0
+    for r_i in 1..rows.len() {
+        let row = rows[r_i]
+        if c_url >= row.len() { continue }
+        let raw_u = row[c_url]
+        let norm_u = normalize_url(raw_u, .Tracking) ?? raw_u.clone()
+        if url_to_pid.lookup(norm_u) is .Some((pid, canonical_u)) {
+            let rec = upsert_enrichment(mut records, pid, canonical_u)
+            if c_ur is .Some(ci) { if ci < row.len() { rec.ahrefs_url_rating = parse_num_i64(row[ci]) } }
+            if c_rd is .Some(ci) { if ci < row.len() { rec.ahrefs_ref_domains = parse_num_i64(row[ci]) } }
+            if c_bl is .Some(ci) { if ci < row.len() { rec.ahrefs_backlinks = parse_num_i64(row[ci]) } }
+            if c_tr is .Some(ci) { if ci < row.len() { rec.ahrefs_org_traffic = parse_num_i64(row[ci]) } }
+            rec.sources_csv = add_source_tag(rec.sources_csv, "ahrefs")
+            rec.updated_at_ns = now_ns
+            records.insert(pid, rec)
+            matched += 1
+        }
+    }
+    matched
+}
+
+priv fn persist_enrichments_and_cwv_issues(
+    mut db: bsqlite.Database,
+    records: Map<i64, PageEnrichmentRecord>,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cwv_issues: Vec<IssueRecord> = []
+    let _ = db.exec("BEGIN;")?
+    let st_en = db.prepare(
+        "INSERT OR REPLACE INTO page_enrichments (page_id, url, psi_strategy, psi_perf_score, psi_seo_score, psi_a11y_score, psi_bp_score, crux_lcp_ms, crux_inp_ms, crux_cls_x1000, lab_lcp_ms, lab_fcp_ms, lab_tbt_ms, lab_cls_x1000, gsc_clicks, gsc_impressions, gsc_ctr_bp, gsc_position_x100, ga4_sessions, ga4_views, ga4_conversions, ga4_bounce_bp, ahrefs_url_rating, ahrefs_ref_domains, ahrefs_backlinks, ahrefs_org_traffic, sources_csv, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+    )?
+    let res_en: Result<(), bsqlite.Error> = try {
+        for pid in records.keys_view() {
+            if records.lookup(pid) is .Some(rec) {
+                st_en.bind(1, .Int(rec.page_id))?
+                st_en.bind(2, ov_text(rec.url))?
+                st_en.bind(3, ov_opt_text(rec.psi_strategy))?
+                st_en.bind(4, ov_opt_int(rec.psi_perf_score))?
+                st_en.bind(5, ov_opt_int(rec.psi_seo_score))?
+                st_en.bind(6, ov_opt_int(rec.psi_a11y_score))?
+                st_en.bind(7, ov_opt_int(rec.psi_bp_score))?
+                st_en.bind(8, ov_opt_int(rec.crux_lcp_ms))?
+                st_en.bind(9, ov_opt_int(rec.crux_inp_ms))?
+                st_en.bind(10, ov_opt_int(rec.crux_cls_x1000))?
+                st_en.bind(11, ov_opt_int(rec.lab_lcp_ms))?
+                st_en.bind(12, ov_opt_int(rec.lab_fcp_ms))?
+                st_en.bind(13, ov_opt_int(rec.lab_tbt_ms))?
+                st_en.bind(14, ov_opt_int(rec.lab_cls_x1000))?
+                st_en.bind(15, ov_opt_int(rec.gsc_clicks))?
+                st_en.bind(16, ov_opt_int(rec.gsc_impressions))?
+                st_en.bind(17, ov_opt_int(rec.gsc_ctr_bp))?
+                st_en.bind(18, ov_opt_int(rec.gsc_position_x100))?
+                st_en.bind(19, ov_opt_int(rec.ga4_sessions))?
+                st_en.bind(20, ov_opt_int(rec.ga4_views))?
+                st_en.bind(21, ov_opt_int(rec.ga4_conversions))?
+                st_en.bind(22, ov_opt_int(rec.ga4_bounce_bp))?
+                st_en.bind(23, ov_opt_int(rec.ahrefs_url_rating))?
+                st_en.bind(24, ov_opt_int(rec.ahrefs_ref_domains))?
+                st_en.bind(25, ov_opt_int(rec.ahrefs_backlinks))?
+                st_en.bind(26, ov_opt_int(rec.ahrefs_org_traffic))?
+                st_en.bind(27, ov_text(rec.sources_csv))?
+                st_en.bind(28, .Int(rec.updated_at_ns))?
+                while st_en.step(mut db)? is .Row { () }
+                st_en.reset(mut db)?
+
+                let eff_lcp: Option<i64> = match rec.crux_lcp_ms { .Some(v) => .Some(v), .None => rec.lab_lcp_ms }
+                if eff_lcp is .Some(lcp) {
+                    if lcp > 2_500 {
+                        let sev = if lcp > 4_000 { Severity.Error } else { Severity.Warn }
+                        let src_kind = if rec.crux_lcp_ms is .Some(_) { "crux" } else { "lab" }
+                        cwv_issues.push(make_issue("cwv.poor_lcp", sev, .Some(rec.page_id), .Some(rec.url.clone()), "{\"lcp_ms\":$lcp,\"source\":\"$src_kind\"}"))
+                    }
+                }
+                if rec.crux_inp_ms is .Some(inp) {
+                    if inp > 200 {
+                        let sev = if inp > 500 { Severity.Error } else { Severity.Warn }
+                        cwv_issues.push(make_issue("cwv.poor_inp", sev, .Some(rec.page_id), .Some(rec.url.clone()), "{\"inp_ms\":$inp,\"source\":\"crux\"}"))
+                    }
+                }
+                let eff_cls: Option<i64> = match rec.crux_cls_x1000 { .Some(v) => .Some(v), .None => rec.lab_cls_x1000 }
+                if eff_cls is .Some(cls) {
+                    if cls > 100 {
+                        let sev = if cls > 250 { Severity.Error } else { Severity.Warn }
+                        let src_kind = if rec.crux_cls_x1000 is .Some(_) { "crux" } else { "lab" }
+                        cwv_issues.push(make_issue("cwv.poor_cls", sev, .Some(rec.page_id), .Some(rec.url.clone()), "{\"cls_x1000\":$cls,\"source\":\"$src_kind\"}"))
+                    }
+                }
+            }
+        }
+    }
+    finish_stmt(move st_en, mut db)?
+    res_en?
+
+    let _ = db.exec("DELETE FROM issues WHERE code IN ('cwv.poor_lcp', 'cwv.poor_inp', 'cwv.poor_cls');")?
+    if !cwv_issues.is_empty() {
+        let rs_max = db.query("SELECT max(id) FROM issues;")?
+        let next_iss_id = if rs_max.rows.is_empty() { 1 } else { cell_i64(rs_max.rows[0], 0) + 1 }
+        insert_issues_batch(mut db, cwv_issues.view_of(), next_iss_id)?
+    }
+    let _ = db.exec("COMMIT;")?
+    cwv_issues.len()
+}
+
+/// Enrich an existing SQLite crawl snapshot with Google PageSpeed Insights / CrUX,
+/// Google Search Console (live API or CSV), GA4 (live API or CSV), and Ahrefs (live API or CSV).
+pub fn enrich_crawl_db(
+    db_path: str,
+    config: EnrichConfig,
+) -> EnrichSummary needs { http.Client, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    let strat = ascii_lower(config.psi_strategy.trim())
+    if strat != "mobile" && strat != "desktop" {
+        fail Error.invalid_input("invalid --psi-strategy '$strat' (use mobile|desktop)")
+    }
+
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let now_ns = std.sys.Clock.wall().ns
+    db.set_clock_wall_ns(now_ns)
+    ensure_enrichment_tables(mut db)?
+
+    let pr_by_id = compute_pagerank_by_id(mut db)?
+    let rs_pages = db.query("SELECT id, url, final_url, status, indexable FROM pages ORDER BY id ASC;")?
+    let url_to_pid: Map<str, (i64, str)> = Map.new()
+    let path_to_pid: Map<str, (i64, str)> = Map.new()
+    let ranked_candidates: Vec<(i64, str, i64)> = []
+
+    for r in rs_pages.rows {
+        let pid = cell_i64(r, 0)
+        let u = cell_str(r, 1)
+        let fu = cell_str(r, 2)
+        let st = cell_i64(r, 3)
+        let idx = cell_i64(r, 4) == 1
+        url_to_pid.insert(u.clone(), (pid, fu.clone()))
+        url_to_pid.insert(fu.clone(), (pid, fu.clone()))
+        if normalize_url(fu, .Tracking) is .Some(nu) { url_to_pid.insert(nu, (pid, fu.clone())) }
+        let pq = url_path_and_query(fu)
+        if !path_to_pid.contains(pq) { path_to_pid.insert(pq, (pid, fu.clone())) }
+        let p_only = url_path(fu)
+        if !path_to_pid.contains(p_only) { path_to_pid.insert(p_only, (pid, fu.clone())) }
+        if st >= 200 && st < 300 && idx {
+            ranked_candidates.push((pid, fu, pr_by_id.lookup(pid) ?? 0))
+        }
+    }
+    ranked_candidates.sort_by { a, b =>
+        if a.2 > b.2 { .Less } else if a.2 < b.2 { .Greater } else if a.0 < b.0 { .Less } else { .Greater }
+    }
+
+    let records = load_existing_enrichments(mut db)?
+    let warnings: Vec<str> = []
+    let timeout = make_api_timeout(config.timeout_ms)
+
+    let psi_pages = enrich_from_psi(ranked_candidates.view_of(), config, strat, timeout, now_ns, mut records, mut warnings)
+    let gsc_matched: u64 = 0
+    if config.gsc_site is .Some(site_prop) {
+        gsc_matched += enrich_from_gsc_api(site_prop, config.gsc_token, config.days, timeout, now_ns, url_to_pid, mut records, mut warnings)
+    }
+    if config.gsc_csv is .Some(p) {
+        gsc_matched += enrich_from_gsc_csv(p, now_ns, url_to_pid, mut records, mut warnings)
+    }
+    let ga4_matched: u64 = 0
+    if config.ga4_property is .Some(prop_id) {
+        ga4_matched += enrich_from_ga4_api(prop_id, config.ga4_token, config.days, timeout, now_ns, path_to_pid, mut records, mut warnings)
+    }
+    if config.ga4_csv is .Some(p) {
+        ga4_matched += enrich_from_ga4_csv(p, now_ns, url_to_pid, path_to_pid, mut records, mut warnings)
+    }
+    let ahrefs_matched: u64 = 0
+    if config.ahrefs_target is .Some(target_dom) {
+        ahrefs_matched += enrich_from_ahrefs_api(target_dom, config.ahrefs_token, timeout, now_ns, url_to_pid, mut records, mut warnings)
+    }
+    if config.ahrefs_csv is .Some(p) {
+        ahrefs_matched += enrich_from_ahrefs_csv(p, now_ns, url_to_pid, mut records, mut warnings)
+    }
+
+    let cwv_issues_added = persist_enrichments_and_cwv_issues(mut db, records)?
+
+    EnrichSummary {
+        db_path: db_path.clone(),
+        pages_enriched: records.len(),
+        psi_pages,
+        gsc_matched,
+        ga4_matched,
+        ahrefs_matched,
+        cwv_issues_added,
+        warnings,
+    }
+}

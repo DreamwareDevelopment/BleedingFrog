@@ -1,0 +1,182 @@
+/// Automatic URL template inference ([[cluster_url_templates]]) and concrete remediation catalog
+/// ([[issue_recommendation]]) shared by triage, SARIF 2.1.0, and Markdown reports.
+namespace bleedingfrog
+
+/// Infer structural URL templates from a raw slice of URLs via per-prefix sibling cardinality.
+pub fn infer_url_templates_from_urls(urls: [str]) -> Vec<str> {
+    let n = urls.len
+    if n == 0 { return [] }
+
+    let seg_lists: Vec<Vec<str>> = []
+    let prefix_children: Map<str, Set<str>> = Map.new()
+
+    for i in 0..n {
+        let segs = url_path_segments(urls[i])
+        let prefix = std.bytes.Bytes.new()
+        for d in 0..segs.len() {
+            let pkey = "${d}:${prefix.to_str() ?? ""}"
+            let child_set = prefix_children.lookup(pkey) ?? Set.new()
+            if child_set.len() < 16 {
+                child_set.insert(segs[d].clone())
+                prefix_children.insert(pkey, child_set)
+            }
+            prefix.push_byte('/')
+            prefix.push_str(segs[d])
+        }
+        seg_lists.push(segs)
+    }
+
+    let out: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0..n {
+        let segs = seg_lists[i]
+        if segs.is_empty() {
+            out.push("/")
+            continue
+        }
+        let tpl = std.bytes.Bytes.new()
+        let prefix = std.bytes.Bytes.new()
+        let max_d = if segs.len() > 5 { 5 } else { segs.len() }
+        for d in 0..max_d {
+            let pkey = "${d}:${prefix.to_str() ?? ""}"
+            let card: u64 = match prefix_children.lookup(pkey) {
+                .Some(cs) => cs.len(),
+                .None => 1,
+            }
+            let norm_seg = classify_dynamic_segment(segs[d], d, card)
+            tpl.push_byte('/')
+            tpl.push_str(norm_seg)
+            prefix.push_byte('/')
+            prefix.push_str(segs[d])
+        }
+        if segs.len() > 5 {
+            tpl.push_str("/...")
+        }
+        out.push(tpl.to_str() ?? "/")
+    }
+    out
+}
+
+/// Automatically infer structural URL templates (e.g. `/blog/{slug}`, `/3/library/{page}.html`,
+/// `/items/{id}`, `/{date}/{id}/{slug}`) across all crawled pages via per-prefix sibling cardinality.
+pub fn cluster_url_templates(mut pages: Vec<PageRecord>) {
+    let urls = [p.final_url.clone() for p in pages]
+    let templates = infer_url_templates_from_urls(urls.view_of())
+    for i in 0..pages.len() {
+        pages[i].url_template = templates[i].clone()
+    }
+}
+
+/// Return a concrete, actionable one-sentence engineering recommendation for any of the 58 audit rules.
+pub fn issue_recommendation(code: str, scope: str, count: i64) -> str {
+    if code == "graph.broken_internal_link" {
+        "Add a 301 redirect or update links targeting '$scope' (fixes $count broken internal link(s))."
+    } else if code == "http.5xx" {
+        "Fix server 5xx error on template '$scope' ($count URL(s) failing)."
+    } else if code == "http.4xx" {
+        "Restore page or add 301 redirect for 4xx URLs in '$scope' ($count URL(s))."
+    } else if code == "http.fetch_error" {
+        "Investigate transport/DNS/timeout failure in '$scope' ($count URL(s))."
+    } else if code == "http.tls12_only" {
+        "Upgrade TLS configuration to support TLS 1.3 on '$scope' (or re-crawl with --browser-fallback)."
+    } else if code == "redirect.loop" {
+        "Break redirect loop on '$scope' immediately."
+    } else if code == "redirect.to_error" {
+        "Point redirecting URLs in '$scope' to a live 200 destination instead of an error page."
+    } else if code == "redirect.chain" {
+        "Collapse multi-hop redirect chains in '$scope' to a single 301 hop."
+    } else if code == "canonical.non_200" {
+        "Update canonical tag in '$scope' to point to a live 200 indexable URL."
+    } else if code == "canonical.chain" {
+        "Point canonical tags in '$scope' directly to the final self-canonical URL."
+    } else if code == "canonical.mismatch" {
+        "Verify whether non-self canonicals in '$scope' are intentional or update internal links to the canonical URL."
+    } else if code == "canonical.missing" {
+        "Add a self-referencing <link rel=\"canonical\"> in the layout for '$scope'."
+    } else if code == "robots.sitemap_noindex" {
+        "Remove noindex URLs from XML sitemaps in '$scope' (conflicting crawl signals)."
+    } else if code == "robots.linked_but_blocked" {
+        "Either remove internal links to robots-disallowed URLs or allow crawling in robots.txt."
+    } else if code == "sitemap.missing_from_crawl" {
+        "Link sitemap-only URLs from site navigation or prune stale entries from sitemap.xml."
+    } else if code == "meta.missing_title" {
+        "Add a unique, descriptive <title> tag in the template for '$scope'."
+    } else if code == "meta.duplicate_title" {
+        "Generate distinct page-specific <title> tags across duplicate URLs in '$scope'."
+    } else if code == "meta.title_length" {
+        "Tune <title> length to 25-60 characters in template '$scope'."
+    } else if code == "meta.missing_description" {
+        "Add a concise meta description template for '$scope' ($count page(s))."
+    } else if code == "meta.duplicate_description" {
+        "Differentiate meta descriptions across pages in '$scope'."
+    } else if code == "heading.missing_h1" {
+        "Add one primary <h1> heading in the layout for '$scope'."
+    } else if code == "heading.multiple_h1" {
+        "Consolidate to a single <h1> and demote secondary headings to <h2> in '$scope'."
+    } else if code == "heading.skipped_level" {
+        "Fix skipped heading hierarchy (e.g. H1 -> H3 without H2) in template '$scope'."
+    } else if code == "content.thin" {
+        "Expand substantive copy (>= 150 words) or noindex utility pages in '$scope'."
+    } else if code == "content.exact_duplicate" {
+        "Consolidate exact-duplicate URLs in '$scope' with 301 redirects or canonical tags."
+    } else if code == "content.near_duplicate" {
+        "Differentiate near-duplicate pages in '$scope' or canonicalize variants."
+    } else if code == "graph.orphan_page" {
+        "Add contextual internal links to orphan pages in '$scope' (see `bleedingfrog link-ops`)."
+    } else if code == "graph.deep_page" {
+        "Surface deep pages (> 4 clicks) in '$scope' via hub pages, breadcrumbs, or category links."
+    } else if code == "graph.broken_external_link" {
+        "Remove or replace broken outbound external link(s) ($count detected)."
+    } else if code == "media.broken_image" {
+        "Fix or replace broken <img> asset URLs in '$scope'."
+    } else if code == "media.missing_alt" {
+        "Add descriptive alt text to images in template '$scope'."
+    } else if code == "media.img_missing_dimensions" {
+        "Add explicit width and height attributes on <img> elements in '$scope' to prevent CLS."
+    } else if code == "social.missing_og" {
+        "Add og:title and og:image meta tags to the head template for '$scope'."
+    } else if code == "social.missing_twitter_card" {
+        "Add <meta name=\"twitter:card\" content=\"summary_large_image\"> to '$scope'."
+    } else if code == "geo.invalid_jsonld" {
+        "Fix malformed JSON-LD syntax in '$scope' so search and AI engines can parse structured data."
+    } else if code == "geo.missing_schema" {
+        "Emit structured JSON-LD (Article/Organization/WebPage/Product) in template '$scope'."
+    } else if code == "geo.schema_incomplete" {
+        "Populate missing required Schema.org properties in JSON-LD for '$scope'."
+    } else if code == "geo.ai_bot_blocked" || code == "geo.page_ai_blocked" {
+        "Review robots.txt Disallow rules blocking AI search crawlers (GPTBot/OAI-SearchBot/ClaudeBot/PerplexityBot)."
+    } else if code == "geo.missing_llms_txt" {
+        "Publish /llms.txt at site root (generate a starter draft with `bleedingfrog llms-txt <DB>`)."
+    } else if code == "geo.llms_txt_broken_link" {
+        "Fix or remove dead link '$scope' referenced in /llms.txt."
+    } else if code == "geo.js_only_content" {
+        "Server-render primary copy, links, and JSON-LD in '$scope' so non-JS AI crawlers see full content."
+    } else if code == "geo.high_html_bloat" {
+        "Reduce inline script/style/DOM payload on '$scope' (very low text-to-HTML ratio hurts LLM extraction)."
+    } else if code == "security.mixed_content" {
+        "Upgrade http:// subresources to https:// in template '$scope'."
+    } else if code == "security.missing_hsts" {
+        "Enable Strict-Transport-Security header at the CDN/edge for '$scope'."
+    } else if code == "security.missing_xcto" {
+        "Add X-Content-Type-Options: nosniff header at the CDN/edge."
+    } else if code == "security.missing_csp" {
+        "Deploy a Content-Security-Policy header on HTML responses."
+    } else if code == "perf.slow_page" {
+        "Optimize TTFB / backend rendering latency on '$scope' (>2s fetch time)."
+    } else if code == "perf.large_html" {
+        "Trim raw HTML document size on '$scope' (>512 KB slows crawling and tokenization)."
+    } else if code == "cwv.poor_lcp" {
+        "Improve Largest Contentful Paint (LCP) on '$scope' (preload hero asset, reduce TTFB, eliminate render-blocking CSS/JS)."
+    } else if code == "cwv.poor_inp" {
+        "Reduce Interaction to Next Paint (INP) on '$scope' (break up long JS main-thread tasks and hydrate lazily)."
+    } else if code == "cwv.poor_cls" {
+        "Eliminate Cumulative Layout Shift (CLS) on '$scope' (reserve media dimensions and avoid late-injected banners)."
+    } else if code == "url.trailing_slash_dup" {
+        "Enforce a single trailing-slash convention with 301 redirects in '$scope'."
+    } else if code == "hreflang.invalid_code" || code == "hreflang.non_200" || code == "hreflang.missing_return_tag" {
+        "Audit bidirectional hreflang annotations and valid BCP 47 codes in '$scope'."
+    } else if code == "custom.grep_missing" {
+        "Restore missing expected content/snippet matched by --grep-missing in '$scope'."
+    } else {
+        "Inspect and remediate '$code' across '$scope' ($count occurrence(s))."
+    }
+}
