@@ -57,6 +57,12 @@ No GUI, no JVM, no Chromium bloat, no `unsafe`, no C FFI. Crawls **2,500 live HT
 
 ## Install
 
+### Homebrew (macOS Apple Silicon · Linux x86_64)
+
+```sh
+brew install DreamwareDevelopment/tap/bleedingfrog
+```
+
 ### 1-Line Prebuilt Binary (macOS arm64 · Linux x86_64)
 
 Downloads the latest GitHub Release archive, verifies its SHA-256 checksum fail-closed, and installs `bleedingfrog` into `~/.local/bin`:
