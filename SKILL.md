@@ -1,12 +1,6 @@
 ---
 name: bleedingfrog
-description: >-
-  Headless site intelligence engine and Screaming Frog alternative for AI agents
-  (v0.1.0). Crawl websites, URL lists, or resumed snapshots into streaming WAL
-  SQLite with 58 deterministic SEO, GEO, security, performance, and CrUX CWV
-  checks, PageRank-weighted root-cause triage, 5-axis health scorecards,
-  internal link recommendations, SARIF 2.1.0, sitemaps, llms.txt, and a
-  confined 12-tool stdio MCP server.
+description: Headless site crawler, 58-rule SEO/GEO/CWV auditor, link-graph triage engine, and 12-tool stdio MCP server written in Blood.
 ---
 
 # Bleeding Frog (`bleedingfrog` `0.1.0`)
