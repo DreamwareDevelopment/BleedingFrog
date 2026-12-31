@@ -19,11 +19,11 @@
     }
   ],
   "blood": {
-    "minVersion": "0.0.26",
+    "minVersion": "0.0.28",
     "testedVersions": [
-      "0.0.26"
+      "0.0.28"
     ],
-    "notes": "Built and verified against the pinned Blood 0.0.26 toolchain with zero unsafe blocks and zero C FFI."
+    "notes": "Built and verified against the pinned Blood 0.0.28 toolchain with zero unsafe blocks and zero C FFI."
   },
   "platforms": [
     "macos",
@@ -69,7 +69,7 @@
   },
   "safety": {
     "notes": [
-      "Blood 0.0.26 pkg/http and pkg/tls are pre-alpha, unaudited, and TLS 1.3-only; intended for public sites, staging previews, and authorized read-only audits.",
+      "Blood 0.0.28 pkg/http and pkg/tls (tls.Unaudited) are pre-alpha, unaudited, and TLS 1.3-only; intended for public sites, staging previews, and authorized read-only audits.",
       "Blocks RFC 6890 private IPs and cleartext http:// URLs by default, uses an IP-pinned loopback proxy for blood-browser fallbacks, and confines MCP file access to --mcp-root.",
       "Not affiliated with Screaming Frog Ltd."
     ]

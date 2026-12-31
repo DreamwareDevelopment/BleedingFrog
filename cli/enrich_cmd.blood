@@ -81,6 +81,7 @@ priv fn cmd_enrich(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, s
         allow_private_ips: false,
     }
     provide {
+        tls.Unaudited,
         http.DnsLookup,
         http.Client.Reactor(rcfg),
         http.Client.Decompress(16_777_216),

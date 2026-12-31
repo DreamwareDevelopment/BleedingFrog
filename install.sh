@@ -14,7 +14,7 @@ Usage: install.sh [OPTIONS]
 Installs the 'bleedingfrog' binary into <prefix>/bin (default: ~/.local/bin).
 When run standalone outside a source checkout, downloads the SHA-256 verified
 prebuilt release archive for your platform (macOS arm64, Linux x86_64, Linux arm64).
-When run from a local source checkout, builds from source with Blood 0.0.26+.
+When run from a local source checkout, builds from source with Blood 0.0.28+.
 
 Options:
   --prefix <dir>       Install prefix (default: $HOME/.local)
@@ -103,7 +103,7 @@ install_from_source() {
     fi
   fi
   if [ ! -x "$BLOOD_BIN" ]; then
-    echo "error: Blood 0.0.26+ toolchain not found at '$BLOOD_BIN'." >&2
+    echo "error: Blood 0.0.28+ toolchain not found at '$BLOOD_BIN'." >&2
     echo "Install Blood first: https://blood-lang.org" >&2
     exit 1
   fi
