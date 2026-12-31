@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="https://github.com/DreamwareDevelopment/BleedingFrog/releases/download/v0.1.0/bleedingfrog-hero.png" alt="Bleeding Frog — Headless Site Intelligence Engine for AI Agents & CI, written in Blood 0.0.26" width="100%">
+<img src="https://github.com/DreamwareDevelopment/BleedingFrog/releases/download/v0.1.0/bleedingfrog-hero.png" alt="Bleeding Frog — Headless Site Intelligence Engine for AI Agents & CI, written in Blood 0.0.28" width="100%">
 
 <p>
   <strong>The headless Site Intelligence Engine &amp; "Screaming Frog for AI Agents and CI"</strong><br>
-  An <strong>8.2 MB</strong>, zero-GC, zero-<code>unsafe</code>, zero-C-FFI site crawler, 58-rule SEO + GEO + Security + Performance + CWV auditor, link-graph triage engine, and 12-tool stdio MCP server written in <a href="https://github.com/anomalyco/blood"><strong>Blood</strong></a> (<code>0.0.26</code>).
+  An <strong>8.2 MB</strong>, zero-GC, zero-<code>unsafe</code>, zero-C-FFI site crawler, 58-rule SEO + GEO + Security + Performance + CWV auditor, link-graph triage engine, and 12-tool stdio MCP server written in <a href="https://github.com/anomalyco/blood"><strong>Blood</strong></a> (<code>0.0.28</code>).
 </p>
 
 <p>
@@ -12,7 +12,7 @@
   <a href="https://github.com/DreamwareDevelopment/BleedingFrog/actions/workflows/blood-scan.yml"><img src="https://img.shields.io/github/actions/workflow/status/DreamwareDevelopment/BleedingFrog/blood-scan.yml?branch=main&style=flat-square&label=Blood%20Scan&color=dc1d34" alt="HOL Blood Scan"></a>
   <a href="https://hol.org/registry/blood-lang/awesome-bleeding-frog"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fblood%2Fawesome-bleeding-frog&style=flat-square" alt="HOL Blood Registry score"></a>
   <a href="https://github.com/DreamwareDevelopment/BleedingFrog/releases/latest"><img src="https://img.shields.io/github/v/release/DreamwareDevelopment/BleedingFrog?style=flat-square&color=dc1d34&label=release" alt="Latest release"></a>
-  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26"><img src="https://img.shields.io/badge/Blood-0.0.26-dc1d34?style=flat-square" alt="Blood 0.0.26"></a>
+  <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.28"><img src="https://img.shields.io/badge/Blood-0.0.28-dc1d34?style=flat-square" alt="Blood 0.0.28"></a>
   <img src="https://img.shields.io/badge/binary-8.2_MB-18181b?style=flat-square" alt="8.2 MB single binary">
   <img src="https://img.shields.io/badge/safety-0_unsafe_%C2%B7_0_C_FFI-18181b?style=flat-square" alt="Zero unsafe, zero C FFI">
   <img src="https://img.shields.io/badge/MCP-12_tools-18181b?style=flat-square" alt="12 MCP tools">
@@ -44,7 +44,7 @@
 <br>
 
 > [!WARNING]
-> **Early open-source release (`v0.1.0`, MIT) built on Blood `0.0.26` (pre-alpha).**
+> **Early open-source release (`v0.1.x`, MIT) built on Blood `0.0.28` (pre-alpha).**
 > CLI flags, MCP schemas, and SQLite tables may evolve before `1.0`. Blood's `pkg/http` and `pkg/tls` are pre-alpha and unaudited—intended for public sites, staging previews, and authorized read-only audits (see [`SECURITY.md`](SECURITY.md)). Not affiliated with Screaming Frog Ltd.
 
 > [!TIP]
@@ -74,9 +74,9 @@ curl -fsSL https://raw.githubusercontent.com/DreamwareDevelopment/BleedingFrog/m
 
 Or download an archive directly from [GitHub Releases](https://github.com/DreamwareDevelopment/BleedingFrog/releases/latest) (verified against `.sha256` checksums).
 
-### Build from Source (Blood `0.0.26`)
+### Build from Source (Blood `0.0.28`)
 
-Requires **Blood `0.0.26`** (`https://blood-lang.org`):
+Requires **Blood `0.0.28`** (`https://blood-lang.org`):
 
 ```sh
 git clone https://github.com/DreamwareDevelopment/BleedingFrog.git
@@ -145,7 +145,7 @@ Measured on Apple Silicon arm64 (macOS, release build `8.2 MB` Mach-O):
 
 ## Architecture & Idiomatic Blood Engineering
 
-Bleeding Frog is structured as a single-namespace (`namespace bleedingfrog`), zero-`unsafe`, zero-C-FFI Blood `0.0.26` showcase package organized into clean domain layers:
+Bleeding Frog is structured as a single-namespace (`namespace bleedingfrog`), zero-`unsafe`, zero-C-FFI Blood `0.0.28` showcase package organized into clean domain layers:
 
 ```text
 bleedingfrog/

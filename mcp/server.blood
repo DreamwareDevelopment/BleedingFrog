@@ -455,6 +455,7 @@ priv fn mcp_run_crawl_tool(
     }
     defer std.sync.Shared.release_mutex(move cookie_jar)
     provide {
+        tls.Unaudited,
         http.DnsLookup,
         http.Client.Reactor(rcfg),
         http.Client.Decompress(config.max_bytes),
@@ -536,6 +537,7 @@ priv fn mcp_run_enrich_tool(
         allow_private_ips: false,
     }
     provide {
+        tls.Unaudited,
         http.DnsLookup,
         http.Client.Reactor(rcfg),
         http.Client.Decompress(16_777_216),
@@ -574,6 +576,7 @@ priv fn mcp_run_ai_access_tool(
     let browser_bin: Option<str> = if policy.allow_browser { resolve_browser_bin(config.browser_bin) } else { .None }
     let temp_dir = resolve_browser_temp_dir()
     provide {
+        tls.Unaudited,
         http.DnsLookup,
         http.Client.Reactor(rcfg),
         http.Client.Decompress(config.max_bytes),

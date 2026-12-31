@@ -4,7 +4,7 @@ Thanks for your interest in contributing to Bleeding Frog (`bleedingfrog`)!
 
 ## Principles
 
-- **Pure Blood, zero `unsafe`, zero C FFI:** Bleeding Frog targets Blood `0.0.26` with capability-scoped first-party Blood packages (`package.blood` / `package.lock`). Do not introduce `unsafe` blocks or native C FFI bridges.
+- **Pure Blood, zero `unsafe`, zero C FFI:** Bleeding Frog targets Blood `0.0.28` with capability-scoped first-party Blood packages (`package.blood` / `package.lock`). Do not introduce `unsafe` blocks or native C FFI bridges.
 - **Strict static hygiene:** Every pull request must pass `blood check`, `blood lint` (`{"lexicon": true}`), and `blood lint --dead` with `0` findings.
 - **Deterministic offline tests:** All tests in `tests/` must run offline without live network access using `http.StubClient`, `Browser.Stub`, `Browser.Unavailable`, and `std.sys.Stdio.Capture`.
 - **Security invariants:** Preserve fail-closed SSRF/cleartext blocking, origin-scoped authentication headers, fail-closed `--proxy` routing, and `--mcp-root` path confinement. See [`SECURITY.md`](SECURITY.md) for private vulnerability reporting.

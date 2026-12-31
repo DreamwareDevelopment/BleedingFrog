@@ -41,5 +41,5 @@
   <text x="144" y="64" fill="#fafafa" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="46" font-weight="800" letter-spacing="-1.2">Bleeding <tspan fill="#ef233c">Frog</tspan></text>
   <!-- Accent rule + technical subtitle -->
   <rect x="146" y="79" width="28" height="3" rx="1.5" fill="#dc1d34"/>
-  <text x="184" y="85" fill="#a1a1aa" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="600" letter-spacing="1.4">HEADLESS SITE INTELLIGENCE · BLOOD 0.0.26</text>
+  <text x="184" y="85" fill="#a1a1aa" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="600" letter-spacing="1.4">HEADLESS SITE INTELLIGENCE · BLOOD 0.0.28</text>
 </svg>

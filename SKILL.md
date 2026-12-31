@@ -3,9 +3,9 @@ name: bleedingfrog
 description: Headless site crawler, 58-rule SEO/GEO/CWV auditor, link-graph triage engine, and 12-tool stdio MCP server written in Blood.
 ---
 
-# Bleeding Frog (`bleedingfrog` `0.1.0`)
+# Bleeding Frog (`bleedingfrog` `0.1.1`)
 
-Single-binary (`8.2 MB`), zero-GC headless site intelligence engine, SEO + GEO + CWV auditor, and link-graph crawler written in Blood (`0.0.26`). Crawls **2,500 live HTTPS pages + 387k edges in 5.41s (461 pages/s) under 236 MB RAM** into portable streaming WAL SQLite 3 (`.db`, schema v1, 61 page columns), enriches snapshots with PSI/CrUX, GSC, GA4, and Ahrefs, and integrates with `blood-browser` for SPA rendering, local lab Web Vitals (`--vitals`), SSR-vs-CSR diffing, and automatic TLS 1.2 fallback.
+Single-binary (`8.2 MB`), zero-GC headless site intelligence engine, SEO + GEO + CWV auditor, and link-graph crawler written in Blood (`0.0.28`). Crawls **2,500 live HTTPS pages + 387k edges in 5.41s (461 pages/s) under 236 MB RAM** into portable streaming WAL SQLite 3 (`.db`, schema v1, 61 page columns), enriches snapshots with PSI/CrUX, GSC, GA4, and Ahrefs, and integrates with `blood-browser` for SPA rendering, local lab Web Vitals (`--vitals`), SSR-vs-CSR diffing, and automatic TLS 1.2 fallback.
 
 ## Recommended Agent Workflow
 

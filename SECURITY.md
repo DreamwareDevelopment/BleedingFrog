@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Bleeding Frog is currently in early open-source pre-1.0 development (`0.1.x`) targeting Blood `0.0.26`.
+Bleeding Frog is currently in early open-source pre-1.0 development (`0.1.x`) targeting Blood `0.0.28`.
 
 | Version | Supported |
 | --- | --- |

@@ -1,6 +1,6 @@
-# Bleeding Frog — Blood Package Guide (`bleedingfrog` `0.1.0`)
+# Bleeding Frog — Blood Package Guide (`bleedingfrog` `0.1.1`)
 
-This is a Blood `0.0.26` package (`package.blood`, `blood-lint.json`, and 45 `.blood` modules — 46 `.blood` files total — all sharing `namespace bleedingfrog`).
+This is a Blood `0.0.28` package (`package.blood`, `blood-lint.json`, and 46 `.blood` modules all sharing `namespace bleedingfrog`).
 
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 

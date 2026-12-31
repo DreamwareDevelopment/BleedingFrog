@@ -274,6 +274,7 @@ priv fn cmd_crawl(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, st
     }
     defer std.sync.Shared.release_mutex(move cookie_jar)
     provide {
+        tls.Unaudited,
         http.DnsLookup,
         http.Client.Reactor(rcfg),
         http.Client.Decompress(config.max_bytes),
@@ -402,6 +403,7 @@ priv fn cmd_ai_access(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock
     let browser_bin = resolve_browser_bin(config.browser_bin)
     let temp_dir = resolve_browser_temp_dir()
     provide {
+        tls.Unaudited,
         http.DnsLookup,
         http.Client.Reactor(rcfg),
         http.Client.Decompress(config.max_bytes),
