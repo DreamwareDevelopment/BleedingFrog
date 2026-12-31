@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build, attest, and attach Linux binaries to (e.g. v0.1.1)'
+        description: 'Release tag to build, attest, and attach binaries to (e.g. v0.1.1)'
         required: true
         type: string
 
@@ -74,9 +74,12 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    outputs:
+      sha256: ${{ steps.pkg.outputs.sha256 }}
     env:
       BLOOD_VERSION: "0.0.26"
       BLOOD_LINUX_X86_64_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+      BLOOD_TOOLCHAIN_AUTO: "0"
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REL_TAG: ${{ needs.prepare-release.outputs.tag }}
       REL_VERSION: ${{ needs.prepare-release.outputs.version }}
@@ -109,6 +112,7 @@ jobs:
           ./bleedingfrog help > /dev/null
 
       - name: Package tarball & checksum
+        id: pkg
         run: |
           set -euo pipefail
           mkdir -p dist/stage
@@ -117,6 +121,8 @@ jobs:
           archive="bleedingfrog-${REL_VERSION}-linux-x86_64.tar.gz"
           tar -C dist/stage -czf "dist/${archive}" bleedingfrog LICENSE README.md SKILL.md
           (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          digest="$(cut -d ' ' -f 1 "dist/${archive}.sha256")"
+          echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
           ls -lh dist/
 
       - name: Generate SLSA build provenance attestation
@@ -142,9 +148,12 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    outputs:
+      sha256: ${{ steps.pkg.outputs.sha256 }}
     env:
       BLOOD_VERSION: "0.0.26"
       BLOOD_LINUX_ARM64_SHA256: "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
+      BLOOD_TOOLCHAIN_AUTO: "0"
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REL_TAG: ${{ needs.prepare-release.outputs.tag }}
       REL_VERSION: ${{ needs.prepare-release.outputs.version }}
@@ -177,6 +186,7 @@ jobs:
           ./bleedingfrog help > /dev/null
 
       - name: Package arm64 tarball & checksum
+        id: pkg
         run: |
           set -euo pipefail
           mkdir -p dist/stage
@@ -185,6 +195,8 @@ jobs:
           archive="bleedingfrog-${REL_VERSION}-linux-arm64.tar.gz"
           tar -C dist/stage -czf "dist/${archive}" bleedingfrog LICENSE README.md SKILL.md
           (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          digest="$(cut -d ' ' -f 1 "dist/${archive}.sha256")"
+          echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
           ls -lh dist/
 
       - name: Generate SLSA build provenance attestation
@@ -200,3 +212,182 @@ jobs:
             "dist/${archive}" \
             "dist/${archive}.sha256" \
             --clobber
+
+  build-macos-arm64:
+    name: Build, Attest & Attach macOS arm64 Release Binary
+    needs: prepare-release
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      sha256: ${{ steps.pkg.outputs.sha256 }}
+    env:
+      BLOOD_VERSION: "0.0.26"
+      BLOOD_MACOS_ARM64_SHA256: "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REL_TAG: ${{ needs.prepare-release.outputs.tag }}
+      REL_VERSION: ${{ needs.prepare-release.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install verified Blood v${{ env.BLOOD_VERSION }} macOS arm64 archive
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "$tmp/$archive"
+          echo "${BLOOD_MACOS_ARM64_SHA256}  ${tmp}/${archive}" | shasum -a 256 -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          blood_bin="$(find "$HOME/.local/blood" -maxdepth 2 -type f -name blood -perm -u+x | head -n 1)"
+          if [ -z "$blood_bin" ]; then
+            echo "error: Blood archive contained no executable blood binary" >&2
+            exit 1
+          fi
+          dirname "$blood_bin" >> "$GITHUB_PATH"
+
+      - name: Verify & build macOS arm64 release binary
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood test --release
+          blood build --release bleedingfrog.main -o bleedingfrog
+          ./bleedingfrog version
+          ./bleedingfrog help > /dev/null
+
+      - name: Package macOS arm64 tarball & checksum
+        id: pkg
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage
+          install -m 0755 bleedingfrog dist/stage/bleedingfrog
+          cp LICENSE README.md SKILL.md dist/stage/
+          archive="bleedingfrog-${REL_VERSION}-macos-arm64.tar.gz"
+          COPYFILE_DISABLE=1 tar -C dist/stage -czf "dist/${archive}" bleedingfrog LICENSE README.md SKILL.md
+          (cd dist && shasum -a 256 "${archive}" > "${archive}.sha256")
+          digest="$(cut -d ' ' -f 1 "dist/${archive}.sha256")"
+          echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
+          ls -lh dist/
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/bleedingfrog-${{ needs.prepare-release.outputs.version }}-macos-arm64.tar.gz
+
+      - name: Upload macOS arm64 asset to GitHub Release
+        run: |
+          set -euo pipefail
+          archive="bleedingfrog-${REL_VERSION}-macos-arm64.tar.gz"
+          gh release upload "${REL_TAG}" \
+            "dist/${archive}" \
+            "dist/${archive}.sha256" \
+            --clobber
+
+  update-homebrew-tap:
+    name: Update DreamwareDevelopment/homebrew-tap Formula
+    needs:
+      - prepare-release
+      - build-linux-x86_64
+      - build-linux-arm64
+      - build-macos-arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    env:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      REL_TAG: ${{ needs.prepare-release.outputs.tag }}
+      REL_VERSION: ${{ needs.prepare-release.outputs.version }}
+      SHA_MACOS_ARM64: ${{ needs.build-macos-arm64.outputs.sha256 }}
+      SHA_LINUX_X86_64: ${{ needs.build-linux-x86_64.outputs.sha256 }}
+      SHA_LINUX_ARM64: ${{ needs.build-linux-arm64.outputs.sha256 }}
+    steps:
+      - name: Check HOMEBREW_TAP_TOKEN secret
+        id: auth
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN secret is not configured; skipping DreamwareDevelopment/homebrew-tap update."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout DreamwareDevelopment/homebrew-tap
+        if: steps.auth.outputs.configured == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: DreamwareDevelopment/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update & push Formula/bleedingfrog.rb
+        if: steps.auth.outputs.configured == 'true'
+        working-directory: homebrew-tap
+        run: |
+          set -euo pipefail
+          for d in "${SHA_MACOS_ARM64}" "${SHA_LINUX_X86_64}" "${SHA_LINUX_ARM64}"; do
+            if ! printf '%s' "$d" | grep -Eq '^[0-9a-f]{64}$'; then
+              echo "error: invalid SHA-256 digest '$d'" >&2
+              exit 1
+            fi
+          done
+
+          cat > Formula/bleedingfrog.rb <<EOF
+          class Bleedingfrog < Formula
+            desc "Headless site crawler, SEO/GEO/CWV auditor, and MCP server written in Blood"
+            homepage "https://github.com/DreamwareDevelopment/BleedingFrog"
+            version "${REL_VERSION}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/DreamwareDevelopment/BleedingFrog/releases/download/${REL_TAG}/bleedingfrog-${REL_VERSION}-macos-arm64.tar.gz"
+                sha256 "${SHA_MACOS_ARM64}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/DreamwareDevelopment/BleedingFrog/releases/download/${REL_TAG}/bleedingfrog-${REL_VERSION}-linux-x86_64.tar.gz"
+                sha256 "${SHA_LINUX_X86_64}"
+              end
+
+              on_arm do
+                url "https://github.com/DreamwareDevelopment/BleedingFrog/releases/download/${REL_TAG}/bleedingfrog-${REL_VERSION}-linux-arm64.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              end
+            end
+
+            def install
+              bin.install "bleedingfrog"
+              doc.install "README.md", "SKILL.md", "LICENSE"
+            end
+
+            test do
+              assert_match "bleedingfrog #{version}", shell_output("#{bin}/bleedingfrog version")
+            end
+          end
+          EOF
+
+          ruby -c Formula/bleedingfrog.rb
+
+          if git diff --quiet Formula/bleedingfrog.rb; then
+            echo "Formula/bleedingfrog.rb is already up to date for ${REL_TAG}."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/bleedingfrog.rb
+          git commit -m "bleedingfrog ${REL_VERSION}"
+          git push origin main
