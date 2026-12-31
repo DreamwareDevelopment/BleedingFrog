@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/dreamwaredevelopment/bleedingfrog.svg)](https://bloodpkg.org/pkg/dreamwaredevelopment/bleedingfrog/)
+
 <div align="center">
 
 <img src="https://github.com/DreamwareDevelopment/BleedingFrog/releases/download/v0.1.0/bleedingfrog-hero.png" alt="Bleeding Frog — Headless Site Intelligence Engine for AI Agents & CI, written in Blood 0.0.28" width="100%">
