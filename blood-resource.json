@@ -1,0 +1,139 @@
+{
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.2.0.schema.json",
+  "specVersion": "1.2.0",
+  "name": "Bleeding Frog",
+  "version": "0.1.1",
+  "kind": "cli-tool",
+  "summary": "Headless site crawler, 58-rule SEO, GEO, security, performance and CWV auditor, link-graph triage engine, and 12-tool stdio MCP server written in Blood.",
+  "url": "https://github.com/DreamwareDevelopment/BleedingFrog",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DreamwareDevelopment/BleedingFrog"
+  },
+  "documentation": "https://github.com/DreamwareDevelopment/BleedingFrog/blob/main/SKILL.md",
+  "license": "MIT",
+  "screenshots": [
+    {
+      "url": "https://github.com/DreamwareDevelopment/BleedingFrog/releases/download/v0.1.0/bleedingfrog-hero.png",
+      "alt": "Bleeding Frog headless site intelligence engine hero graphic showing CLI, SQLite snapshots, and MCP server capabilities."
+    }
+  ],
+  "blood": {
+    "minVersion": "0.0.26",
+    "testedVersions": [
+      "0.0.26"
+    ],
+    "notes": "Built and verified against the pinned Blood 0.0.26 toolchain with zero unsafe blocks and zero C FFI."
+  },
+  "platforms": [
+    "macos",
+    "linux"
+  ],
+  "maturity": "alpha",
+  "topics": [
+    "seo",
+    "geo",
+    "crawler",
+    "mcp",
+    "sqlite",
+    "sarif",
+    "cli",
+    "ai-agents"
+  ],
+  "maintainers": [
+    {
+      "github": "DreamwareDevelopment",
+      "name": "Zander Pyle"
+    }
+  ],
+  "usage": {
+    "summary": "Install via Homebrew or prebuilt SHA-256-verified tarballs, crawl sites into WAL SQLite snapshots, triage issues by PageRank, or expose 12 tools over stdio MCP.",
+    "commands": [
+      {
+        "label": "Install via Homebrew",
+        "command": "brew install DreamwareDevelopment/tap/bleedingfrog"
+      },
+      {
+        "label": "Crawl a site into SQLite",
+        "command": "bleedingfrog crawl https://example.com -o site.db"
+      },
+      {
+        "label": "Run PageRank root-cause triage",
+        "command": "bleedingfrog triage site.db"
+      },
+      {
+        "label": "Start confined stdio MCP server",
+        "command": "bleedingfrog mcp --mcp-root ./crawls"
+      }
+    ]
+  },
+  "safety": {
+    "notes": [
+      "Blood 0.0.26 pkg/http and pkg/tls are pre-alpha, unaudited, and TLS 1.3-only; intended for public sites, staging previews, and authorized read-only audits.",
+      "Blocks RFC 6890 private IPs and cleartext http:// URLs by default, uses an IP-pinned loopback proxy for blood-browser fallbacks, and confines MCP file access to --mcp-root.",
+      "Not affiliated with Screaming Frog Ltd."
+    ]
+  },
+  "links": [
+    {
+      "label": "GitHub Releases",
+      "url": "https://github.com/DreamwareDevelopment/BleedingFrog/releases",
+      "kind": "release"
+    },
+    {
+      "label": "Agent Skill (SKILL.md)",
+      "url": "https://github.com/DreamwareDevelopment/BleedingFrog/blob/main/SKILL.md",
+      "kind": "documentation"
+    },
+    {
+      "label": "Security Policy",
+      "url": "https://github.com/DreamwareDevelopment/BleedingFrog/blob/main/SECURITY.md",
+      "kind": "documentation"
+    },
+    {
+      "label": "Changelog",
+      "url": "https://github.com/DreamwareDevelopment/BleedingFrog/blob/main/CHANGELOG.md",
+      "kind": "documentation"
+    }
+  ],
+  "packages": [
+    {
+      "path": ".",
+      "releaseTag": "v{version}",
+      "access": [
+        {
+          "kind": "Net",
+          "reason": "Crawls target HTTPS/HTTP origins, queries optional PSI/GSC/GA4/Ahrefs APIs, and serves an ephemeral loopback IP-pinned CONNECT proxy for blood-browser."
+        },
+        {
+          "kind": "Fs",
+          "reason": "Reads URL lists, cookies, CSV enrichments, and SQLite crawl snapshots, and writes SQLite databases, SARIF, CSV, JSONL, sitemaps, llms.txt, and reports."
+        },
+        {
+          "kind": "Process",
+          "reason": "Optionally launches blood-browser for SPA rendering, local lab Web Vitals, SSR-vs-CSR diffing, and automatic TLS 1.2 fallback."
+        },
+        {
+          "kind": "Env",
+          "reason": "Reads CLI arguments and optional environment configuration for auth tokens, proxies, and API keys."
+        },
+        {
+          "kind": "Stdio",
+          "reason": "Emits CLI summaries, JSON/SARIF/Markdown outputs, and serves JSON-RPC messages over stdio for the MCP server."
+        },
+        {
+          "kind": "Clock",
+          "reason": "Enforces request timeouts, crawl wall-clock deadlines, per-host rate spacing, and latency percentiles."
+        },
+        {
+          "kind": "Random",
+          "reason": "Supplies entropy required by Blood pkg/http and pkg/tls handshakes."
+        },
+        {
+          "kind": "Scheduler",
+          "reason": "Drives bounded concurrent HTTP crawl workers and asynchronous proxy I/O."
+        }
+      ]
+    }
+  ]
+}

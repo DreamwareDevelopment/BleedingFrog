@@ -7,21 +7,27 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag to build and attach Linux x86_64 binaries to (e.g. v0.1.0)'
+        description: 'Release tag to build, attest, and attach Linux binaries to (e.g. v0.1.1)'
         required: true
         type: string
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build-linux-x86_64:
-    name: Build & Attach Linux x86_64 Release Binary
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  prepare-release:
+    name: Validate Tag & Ensure GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
     env:
-      BLOOD_VERSION: "0.0.26"
-      BLOOD_LINUX_X86_64_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       INPUT_TAG: ${{ inputs.tag }}
     steps:
@@ -48,9 +54,36 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
 
+      - name: Ensure GitHub Release exists
+        env:
+          REL_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${REL_TAG}" >/dev/null 2>&1; then
+            gh release create "${REL_TAG}" \
+              --title "Bleeding Frog ${REL_TAG}" \
+              --generate-notes
+          fi
+
+  build-linux-x86_64:
+    name: Build, Attest & Attach Linux x86_64 Release Binary
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      BLOOD_VERSION: "0.0.26"
+      BLOOD_LINUX_X86_64_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REL_TAG: ${{ needs.prepare-release.outputs.tag }}
+      REL_VERSION: ${{ needs.prepare-release.outputs.version }}
+    steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ steps.tag.outputs.tag }}
+          ref: ${{ needs.prepare-release.outputs.tag }}
           persist-credentials: false
 
       - name: Install verified Blood v${{ env.BLOOD_VERSION }} archive
@@ -76,8 +109,6 @@ jobs:
           ./bleedingfrog help > /dev/null
 
       - name: Package tarball & checksum
-        env:
-          REL_VERSION: ${{ steps.tag.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist/stage
@@ -88,10 +119,12 @@ jobs:
           (cd dist && sha256sum "${archive}" > "${archive}.sha256")
           ls -lh dist/
 
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/bleedingfrog-${{ needs.prepare-release.outputs.version }}-linux-x86_64.tar.gz
+
       - name: Upload Linux x86_64 asset to GitHub Release
-        env:
-          REL_TAG: ${{ steps.tag.outputs.tag }}
-          REL_VERSION: ${{ steps.tag.outputs.version }}
         run: |
           set -euo pipefail
           archive="bleedingfrog-${REL_VERSION}-linux-x86_64.tar.gz"
@@ -101,41 +134,24 @@ jobs:
             --clobber
 
   build-linux-arm64:
-    name: Build & Attach Linux arm64 Release Binary
+    name: Build, Attest & Attach Linux arm64 Release Binary
+    needs: prepare-release
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     env:
       BLOOD_VERSION: "0.0.26"
       BLOOD_LINUX_ARM64_SHA256: "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      INPUT_TAG: ${{ inputs.tag }}
+      REL_TAG: ${{ needs.prepare-release.outputs.tag }}
+      REL_VERSION: ${{ needs.prepare-release.outputs.version }}
     steps:
-      - name: Resolve release tag
-        id: tag
-        run: |
-          set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            tag="${INPUT_TAG}"
-          else
-            tag="${GITHUB_REF_NAME}"
-          fi
-          case "$tag" in
-            v[0-9]*) ;;
-            *)
-              echo "error: invalid release tag '$tag'" >&2
-              exit 1
-              ;;
-          esac
-          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'; then
-            echo "error: tag '$tag' does not match semver format" >&2
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
-
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ steps.tag.outputs.tag }}
+          ref: ${{ needs.prepare-release.outputs.tag }}
           persist-credentials: false
 
       - name: Install verified Blood v${{ env.BLOOD_VERSION }} arm64 archive
@@ -161,8 +177,6 @@ jobs:
           ./bleedingfrog help > /dev/null
 
       - name: Package arm64 tarball & checksum
-        env:
-          REL_VERSION: ${{ steps.tag.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist/stage
@@ -173,10 +187,12 @@ jobs:
           (cd dist && sha256sum "${archive}" > "${archive}.sha256")
           ls -lh dist/
 
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/bleedingfrog-${{ needs.prepare-release.outputs.version }}-linux-arm64.tar.gz
+
       - name: Upload Linux arm64 asset to GitHub Release
-        env:
-          REL_TAG: ${{ steps.tag.outputs.tag }}
-          REL_VERSION: ${{ steps.tag.outputs.version }}
         run: |
           set -euo pipefail
           archive="bleedingfrog-${REL_VERSION}-linux-arm64.tar.gz"

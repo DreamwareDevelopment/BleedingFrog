@@ -10,6 +10,7 @@
 <p>
   <a href="https://github.com/DreamwareDevelopment/BleedingFrog/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/DreamwareDevelopment/BleedingFrog/ci.yml?branch=main&style=flat-square&label=CI&color=dc1d34" alt="CI status"></a>
   <a href="https://github.com/DreamwareDevelopment/BleedingFrog/actions/workflows/blood-scan.yml"><img src="https://img.shields.io/github/actions/workflow/status/DreamwareDevelopment/BleedingFrog/blood-scan.yml?branch=main&style=flat-square&label=Blood%20Scan&color=dc1d34" alt="HOL Blood Scan"></a>
+  <a href="https://hol.org/registry/blood-lang/awesome-bleeding-frog"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fblood%2Fawesome-bleeding-frog&style=flat-square" alt="HOL Blood Registry score"></a>
   <a href="https://github.com/DreamwareDevelopment/BleedingFrog/releases/latest"><img src="https://img.shields.io/github/v/release/DreamwareDevelopment/BleedingFrog?style=flat-square&color=dc1d34&label=release" alt="Latest release"></a>
   <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26"><img src="https://img.shields.io/badge/Blood-0.0.26-dc1d34?style=flat-square" alt="Blood 0.0.26"></a>
   <img src="https://img.shields.io/badge/binary-8.2_MB-18181b?style=flat-square" alt="8.2 MB single binary">
