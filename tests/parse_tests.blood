@@ -272,3 +272,71 @@ test "parse: typed domain enums enforce exhaustive wire mappings and gates" {
     assert FailOnLevel.Error.is_tripped(1, 0) && !FailOnLevel.Error.is_tripped(0, 5)
     assert FailOnLevel.Warn.is_tripped(0, 1) && !FailOnLevel.None.is_tripped(9, 9)
 }
+
+test "parse: blood-mutate boundary hardening for url_origin, host_in_scope, and uppercase hex segments" {
+    // Explicit default vs non-default ports on http/https
+    assert url_origin("https://example.com:443/docs") == .Some("https://example.com")
+    assert url_origin("https://example.com:8443/docs") == .Some("https://example.com:8443")
+    assert url_origin("http://example.com:80/docs") == .Some("http://example.com")
+    assert url_origin("http://example.com:8080/docs") == .Some("http://example.com:8080")
+
+    // Empty seed or candidate host is never in scope
+    assert !host_in_scope("", "example.com", true)
+    assert !host_in_scope("example.com", "", true)
+    assert !host_in_scope("", "", false)
+
+    // Uppercase 'F' boundary in hex/UUID template classification
+    assert classify_dynamic_segment("0123456789ABCDEFF", 1, 1) == "{uuid}"
+    assert classify_dynamic_segment("FFFFFFFFFFFFFFFF", 1, 1) == "{uuid}"
+}
+
+test "parse: blood-mutate boundary hardening for robots.txt anchored globs, crawl-delay bounds, and caps" {
+    // Crawl-delay bounds: reject negative and > 600s, accept 0 and 600s
+    let neg_delay = parse_robots("User-agent: *\nCrawl-delay: -1\n")
+    assert robots_crawl_delay_ms(neg_delay, "BleedingFrog") is .None
+    let huge_delay = parse_robots("User-agent: *\nCrawl-delay: 601\n")
+    assert robots_crawl_delay_ms(huge_delay, "BleedingFrog") is .None
+    let max_delay = parse_robots("User-agent: *\nCrawl-delay: 600\n")
+    assert robots_crawl_delay_ms(max_delay, "BleedingFrog") == .Some(600_000)
+
+    // End-anchored `$` patterns and wildcard backtracking
+    assert robots_pattern_matches("/exact$", "/exact")
+    assert !robots_pattern_matches("/exact$", "/exact/more")
+    assert !robots_pattern_matches("/exact$", "/xexact")
+    assert robots_pattern_matches("/*.pdf$", "/docs/guide.pdf")
+    assert robots_pattern_matches("/*.pdf$", "/a.pdf/final.pdf")
+    assert !robots_pattern_matches("/*.pdf$", "/a.pdf/trailing")
+
+    // Exact MAX_ROBOTS_GROUPS (256) cap
+    let many_groups = std.bytes.Bytes.with_capacity(8_192)
+    for g in 0..260 {
+        many_groups.push_str("User-agent: bot-")
+        many_groups.push_u64(g)
+        many_groups.push_str("\nDisallow: /p\n")
+    }
+    let gdoc = parse_robots(many_groups.to_str() ?? "")
+    assert gdoc.groups.len() == 256
+
+    // Exact MAX_ROBOTS_RULES_PER_GROUP (2048) cap
+    let many_rules = std.bytes.Bytes.with_capacity(40_960)
+    many_rules.push_str("User-agent: *\n")
+    for r in 0..2_055 {
+        many_rules.push_str("Disallow: /r/")
+        many_rules.push_u64(r)
+        many_rules.push_byte('\n')
+    }
+    let rdoc = parse_robots(many_rules.to_str() ?? "")
+    assert rdoc.groups.len() == 1
+    assert rdoc.groups[0].rules.len() == 2_048
+}
+
+test "parse: blood-mutate boundary hardening for SimHash short docs and exact text hash" {
+    // 1-word SimHash equals raw FNV-1a bit pattern (catches bit-test inversion)
+    assert compute_simhash64(["alpha"]) == std.hash.fnv1a("alpha")
+    assert compute_simhash64([]) == 0
+
+    // Exact text hash distinguishes empty vs 1-word inputs
+    assert compute_exact_text_hash([]) == 0
+    assert compute_exact_text_hash(["alpha"]) == std.hash.fnv1a("alpha")
+    assert compute_exact_text_hash(["alpha"]) != 0
+}
