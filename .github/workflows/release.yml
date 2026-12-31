@@ -99,3 +99,88 @@ jobs:
             "dist/${archive}" \
             "dist/${archive}.sha256" \
             --clobber
+
+  build-linux-arm64:
+    name: Build & Attach Linux arm64 Release Binary
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      BLOOD_VERSION: "0.0.26"
+      BLOOD_LINUX_ARM64_SHA256: "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Resolve release tag
+        id: tag
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          case "$tag" in
+            v[0-9]*) ;;
+            *)
+              echo "error: invalid release tag '$tag'" >&2
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'; then
+            echo "error: tag '$tag' does not match semver format" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install verified Blood v${{ env.BLOOD_VERSION }} arm64 archive
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "$tmp/$archive"
+          echo "${BLOOD_LINUX_ARM64_SHA256}  ${tmp}/${archive}" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Verify & build Linux arm64 release binary
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood test --release
+          blood build --release bleedingfrog.main -o bleedingfrog
+          ./bleedingfrog version
+          ./bleedingfrog help > /dev/null
+
+      - name: Package arm64 tarball & checksum
+        env:
+          REL_VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage
+          install -m 0755 bleedingfrog dist/stage/bleedingfrog
+          cp LICENSE README.md SKILL.md dist/stage/
+          archive="bleedingfrog-${REL_VERSION}-linux-arm64.tar.gz"
+          tar -C dist/stage -czf "dist/${archive}" bleedingfrog LICENSE README.md SKILL.md
+          (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          ls -lh dist/
+
+      - name: Upload Linux arm64 asset to GitHub Release
+        env:
+          REL_TAG: ${{ steps.tag.outputs.tag }}
+          REL_VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive="bleedingfrog-${REL_VERSION}-linux-arm64.tar.gz"
+          gh release upload "${REL_TAG}" \
+            "dist/${archive}" \
+            "dist/${archive}.sha256" \
+            --clobber

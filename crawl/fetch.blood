@@ -171,6 +171,12 @@ priv fn build_browser_options(
     } else {
         .Some(std.text.join(config.no_proxy, ","))
     }
+    let same_site_host: Option<str> = if config.same_site_only {
+        let seed_h = url_host(config.seed_url)
+        if !seed_h.is_empty() { .Some(seed_h) } else { .Some(url_host(target_url)) }
+    } else {
+        .None
+    }
     BrowserRenderOptions {
         run_js,
         collect_vitals,
@@ -186,6 +192,8 @@ priv fn build_browser_options(
         allow_http: config.allow_http,
         allow_private_ips: config.allow_private_ips,
         auth_origin: auth_origin.clone(),
+        same_site_host,
+        allow_subdomains: config.allow_subdomains,
     }
 }
 
@@ -450,6 +458,13 @@ priv fn fetch_one_landed(
                             .Some(next_url) => {
                                 if cur.starts_with("https://") && next_url.starts_with("http://") {
                                     return fetch_error_landed(orig_url, next_url, resp.status.to_i64(), elapsed_ms, .Http, "https_downgrade_blocked:$next_url", move redirects)
+                                }
+                                if config.same_site_only {
+                                    let base_h = url_host(orig_url)
+                                    let next_h = url_host(next_url)
+                                    if !host_in_scope(base_h, next_h, config.allow_subdomains) {
+                                        return fetch_error_landed(orig_url, next_url, resp.status.to_i64(), elapsed_ms, .Http, "off_site_redirect_blocked:$next_url", move redirects)
+                                    }
                                 }
                                 if seen_hops.contains(next_url) {
                                     return fetch_error_landed(orig_url, next_url, resp.status.to_i64(), elapsed_ms, .Http, "redirect_loop", move redirects)

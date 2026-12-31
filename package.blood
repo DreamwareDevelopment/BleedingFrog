@@ -5,7 +5,7 @@
 /// Intended for public sites, staging previews, and authorized read-only audits.
 Package {
     name: "bleedingfrog"
-    version: "0.1.0"
+    version: "0.1.1"
     toolchain: "0.0.26"
     entry: "bleedingfrog.main"
     deps: [

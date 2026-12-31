@@ -11,6 +11,8 @@ pub struct CrawlConfig {
     pub overwrite: bool = true
     pub max_pages: u64 = 500
     pub max_depth: u64 = 10
+    pub max_wall_ms: u64 = 0
+    pub same_site_only: bool = false
     pub concurrency: u64 = 16
     pub delay_ms: u64 = 200
     pub timeout_ms: u64 = 15_000

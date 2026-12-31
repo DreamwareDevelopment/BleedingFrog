@@ -65,6 +65,8 @@ CRAWL OPTIONS:
   --select <NAME=CSS>        Streaming CSS Selector Extraction (e.g. `price=.price` or `img=article img::attr(src)`)
   --allow-http               Allow cleartext http:// URLs (default: refused)
   --allow-private-ips        Allow RFC 6890 private IPs (default: refused)
+  --same-site-only           Refuse off-site redirect hops and off-site browser tunnels
+  --max-wall-ms <MS>         Hard wall-clock crawl deadline in ms (flushes frontier for --resume)
   --ignore-robots            Ignore robots.txt rules (only for sites you own)
   --js                       Render SPA pages via blood-browser
   --wait-until <EVENT>       SPA readiness: settled (default) | load | domcontentloaded | networkidle0 | networkidle2
