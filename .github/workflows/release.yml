@@ -59,8 +59,9 @@ jobs:
           REL_TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          if ! gh release view "${REL_TAG}" >/dev/null 2>&1; then
+          if ! gh release view "${REL_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "${REL_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
               --title "Bleeding Frog ${REL_TAG}" \
               --generate-notes
           fi
@@ -135,6 +136,7 @@ jobs:
           set -euo pipefail
           archive="bleedingfrog-${REL_VERSION}-linux-x86_64.tar.gz"
           gh release upload "${REL_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
             "dist/${archive}" \
             "dist/${archive}.sha256" \
             --clobber
@@ -209,6 +211,7 @@ jobs:
           set -euo pipefail
           archive="bleedingfrog-${REL_VERSION}-linux-arm64.tar.gz"
           gh release upload "${REL_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
             "dist/${archive}" \
             "dist/${archive}.sha256" \
             --clobber
@@ -288,6 +291,7 @@ jobs:
           set -euo pipefail
           archive="bleedingfrog-${REL_VERSION}-macos-arm64.tar.gz"
           gh release upload "${REL_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
             "dist/${archive}" \
             "dist/${archive}.sha256" \
             --clobber
