@@ -1,13 +1,13 @@
-/// Statistical microbenchmarks runnable via `blood bench` over Bleeding Frog's hottest pure kernels.
-namespace bleedingfrog
+/// Statistical microbenchmarks runnable via `blood bench` over bloodcrawler's hottest pure kernels.
+namespace bloodcrawler
 
 priv fn sample_html_document() -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(8192)
     out.push_str("""
     <!doctype html><html lang="en"><head>
-      <title>Bleeding Frog Benchmark Document &amp; Performance Test</title>
+      <title>bloodcrawler Benchmark Document &amp; Performance Test</title>
       <meta name="description" content="Single-pass streaming HTML5 extractor benchmark payload.">
-      <meta property="og:title" content="Bleeding Frog Bench">
+      <meta property="og:title" content="bloodcrawler Bench">
       <meta property="og:image" content="https://bench.test/og.png">
       <meta name="twitter:card" content="summary_large_image">
       <link rel="canonical" href="https://bench.test/docs/guide">
@@ -86,13 +86,13 @@ pub fn bench_robots_match(mut b: std.perf.Bencher) -> u64 {
     """)
     let acc: u64 = 0
     while b.step() {
-        if robots_is_allowed(doc, "BleedingFrog", "/admin/status") { acc = acc.wrapping_add(1) }
+        if robots_is_allowed(doc, "Bloodcrawler", "/admin/status") { acc = acc.wrapping_add(1) }
         if !robots_is_allowed(doc, "GPTBot", "/internal/secret") { acc = acc.wrapping_add(1) }
     }
     acc
 }
 
-/// Benchmark 128-bit URL fingerprinting powering Bleeding Frog's compact enterprise seen-set.
+/// Benchmark 128-bit URL fingerprinting powering bloodcrawler's compact enterprise seen-set.
 pub fn bench_url_fingerprint_128(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
     while b.step() {

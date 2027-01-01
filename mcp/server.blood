@@ -1,12 +1,12 @@
-/// Pure-Blood stdio MCP server (`pkg/mcp` + `pkg/mcp/stdio`) exposing 12 Bleeding Frog tools
+/// Pure-Blood stdio MCP server (`pkg/mcp` + `pkg/mcp/stdio`) exposing 12 bloodcrawler tools
 /// with workspace path confinement (`--mcp-root`), non-SQLite overwrite protection, verified
-/// Bleeding Frog DB gating on `bleedingfrog_query`, and opt-in privileged network controls.
-namespace bleedingfrog
+/// bloodcrawler DB gating on `bloodcrawler_query`, and opt-in privileged network controls.
+namespace bloodcrawler
 
-/// Security policy governing the MCP server surface (`bleedingfrog mcp`).
+/// Security policy governing the MCP server surface (`bloodcrawler mcp`).
 /// Safe by default: confines all filesystem paths to `root_dir`, disables `cookie_file`,
 /// `allow_private_ips`, `allow_http`, `proxy`, and `blood-browser` invocation unless explicitly
-/// unlocked by the operator via CLI flags on `bleedingfrog mcp`.
+/// unlocked by the operator via CLI flags on `bloodcrawler mcp`.
 @derive(std.Eq, std.Show)
 pub struct McpSecurityPolicy {
     pub root_dir: str = "."
@@ -125,22 +125,22 @@ pub fn assert_safe_overwrite_sqlite_target(path: str) needs { std.sys.Fs } fails
     }
 }
 
-/// Verify that `db_path` is a genuine Bleeding Frog crawl snapshot before executing arbitrary SQL via MCP.
-pub fn assert_bleedingfrog_db(db_path: str) needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+/// Verify that `db_path` is a genuine bloodcrawler crawl snapshot before executing arbitrary SQL via MCP.
+pub fn assert_bloodcrawler_db(db_path: str) needs { std.sys.Fs } fails { Error, bsqlite.Error } {
     let db = bsqlite.Database.open(db_path)?
     defer bsqlite.Database.close(move db)
     let tv = read_meta(mut db, "tool_version") catch {
-        _ => fail Error.invalid_input("'$db_path' is not a Bleeding Frog crawl database (missing crawl_meta)")
+        _ => fail Error.invalid_input("'$db_path' is not a bloodcrawler crawl database (missing crawl_meta)")
     }
     let sv = read_meta(mut db, "schema_version") catch {
-        _ => fail Error.invalid_input("'$db_path' is not a Bleeding Frog crawl database (missing schema_version)")
+        _ => fail Error.invalid_input("'$db_path' is not a bloodcrawler crawl database (missing schema_version)")
     }
     if tv is .None || sv is .None {
-        fail Error.invalid_input("'$db_path' is not a Bleeding Frog crawl database")
+        fail Error.invalid_input("'$db_path' is not a bloodcrawler crawl database")
     }
 }
 
-/// JSON arguments for `bleedingfrog_crawl`.
+/// JSON arguments for `bloodcrawler_crawl`.
 @derive(std.Json)
 pub struct McpCrawlArgs {
     pub url: Option<str> = .None
@@ -174,7 +174,7 @@ pub struct McpCrawlArgs {
     pub select: Option<Vec<str>> = .None
 }
 
-/// JSON arguments for `bleedingfrog_issues`.
+/// JSON arguments for `bloodcrawler_issues`.
 @derive(std.Json)
 pub struct McpIssuesArgs {
     pub db_path: str
@@ -185,28 +185,28 @@ pub struct McpIssuesArgs {
     pub no_page_text: Option<bool> = .None
 }
 
-/// JSON arguments for `bleedingfrog_diff`.
+/// JSON arguments for `bloodcrawler_diff`.
 @derive(std.Json)
 pub struct McpDiffArgs {
     pub old_db: str
     pub new_db: str
 }
 
-/// JSON arguments for `bleedingfrog_graph`.
+/// JSON arguments for `bloodcrawler_graph`.
 @derive(std.Json)
 pub struct McpGraphArgs {
     pub db_path: str
     pub top_n: Option<u64> = .None
 }
 
-/// JSON arguments for `bleedingfrog_query`.
+/// JSON arguments for `bloodcrawler_query`.
 @derive(std.Json)
 pub struct McpQueryArgs {
     pub db_path: str
     pub sql: str
 }
 
-/// JSON arguments for `bleedingfrog_export`.
+/// JSON arguments for `bloodcrawler_export`.
 @derive(std.Json)
 pub struct McpExportArgs {
     pub db_path: str
@@ -215,7 +215,7 @@ pub struct McpExportArgs {
     pub no_page_text: Option<bool> = .None
 }
 
-/// JSON arguments for `bleedingfrog_ai_access`.
+/// JSON arguments for `bloodcrawler_ai_access`.
 @derive(std.Json)
 pub struct McpAiAccessArgs {
     pub url: str
@@ -223,20 +223,20 @@ pub struct McpAiAccessArgs {
     pub browser_fallback: Option<bool> = .None
 }
 
-/// JSON arguments for `bleedingfrog_triage`.
+/// JSON arguments for `bloodcrawler_triage`.
 @derive(std.Json)
 pub struct McpTriageArgs {
     pub db_path: str
     pub top_n: Option<u64> = .None
 }
 
-/// JSON arguments for `bleedingfrog_score`.
+/// JSON arguments for `bloodcrawler_score`.
 @derive(std.Json)
 pub struct McpScoreArgs {
     pub db_path: str
 }
 
-/// JSON arguments for `bleedingfrog_link_ops`.
+/// JSON arguments for `bloodcrawler_link_ops`.
 @derive(std.Json)
 pub struct McpLinkOpsArgs {
     pub db_path: str
@@ -244,14 +244,14 @@ pub struct McpLinkOpsArgs {
     pub no_page_text: Option<bool> = .None
 }
 
-/// JSON arguments for `bleedingfrog_report`.
+/// JSON arguments for `bloodcrawler_report`.
 @derive(std.Json)
 pub struct McpReportArgs {
     pub db_path: str
     pub no_page_text: Option<bool> = .None
 }
 
-/// JSON arguments for `bleedingfrog_enrich`.
+/// JSON arguments for `bloodcrawler_enrich`.
 @derive(std.Json)
 pub struct McpEnrichArgs {
     pub db_path: str
@@ -267,7 +267,7 @@ pub struct McpEnrichArgs {
     pub days: Option<u64> = .None
 }
 
-/// Compact summary payload emitted by `crawl --json` and `bleedingfrog_crawl`.
+/// Compact summary payload emitted by `crawl --json` and `bloodcrawler_crawl`.
 @derive(std.Json)
 pub struct McpCrawlSummary {
     pub target: str
@@ -318,20 +318,20 @@ priv fn mcp_run_crawl_tool(
 ) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let allow_http = args.allow_http ?? false
     if allow_http && !policy.allow_http {
-        return mcp.Tool.Result.error("allow_http is disabled by MCP policy (start `bleedingfrog mcp --allow-http` to permit)")
+        return mcp.Tool.Result.error("allow_http is disabled by MCP policy (start `bloodcrawler mcp --allow-http` to permit)")
     }
     let allow_private_ips = args.allow_private_ips ?? false
     if allow_private_ips && !policy.allow_private_ips {
-        return mcp.Tool.Result.error("allow_private_ips is disabled by MCP policy (start `bleedingfrog mcp --allow-private-ips` to permit)")
+        return mcp.Tool.Result.error("allow_private_ips is disabled by MCP policy (start `bloodcrawler mcp --allow-private-ips` to permit)")
     }
     if args.proxy is .Some(px) {
         if !px.trim().is_empty() && !policy.allow_proxy {
-            return mcp.Tool.Result.error("proxy is disabled by MCP policy (start `bleedingfrog mcp --allow-proxy` to permit)")
+            return mcp.Tool.Result.error("proxy is disabled by MCP policy (start `bloodcrawler mcp --allow-proxy` to permit)")
         }
     }
     if args.cookie_file is .Some(cf) {
         if !cf.trim().is_empty() && !policy.allow_cookie_file {
-            return mcp.Tool.Result.error("cookie_file is disabled by MCP policy (start `bleedingfrog mcp --allow-cookie-file` to permit)")
+            return mcp.Tool.Result.error("cookie_file is disabled by MCP policy (start `bloodcrawler mcp --allow-cookie-file` to permit)")
         }
     }
 
@@ -341,7 +341,7 @@ priv fn mcp_run_crawl_tool(
     // Default browser_fallback OFF in MCP so hostile TLS 1.2 servers cannot coerce blood-browser fallback.
     let browser_fallback = args.browser_fallback ?? false
     if (use_js || collect_vitals || diff_js > 0 || browser_fallback) && !policy.allow_browser {
-        return mcp.Tool.Result.error("blood-browser modes (use_js, collect_vitals, diff_js, browser_fallback) are disabled by MCP policy (start `bleedingfrog mcp --allow-browser` to permit)")
+        return mcp.Tool.Result.error("blood-browser modes (use_js, collect_vitals, diff_js, browser_fallback) are disabled by MCP policy (start `bloodcrawler mcp --allow-browser` to permit)")
     }
 
     let raw_out = match args.out_path {
@@ -479,7 +479,7 @@ priv fn mcp_run_enrich_tool(
     let db_path = resolve_confined_mcp_path(policy.root_dir, args.db_path, true) catch {
         Error { message, .. } => return mcp.Tool.Result.error(message)
     }
-    assert_bleedingfrog_db(db_path) catch {
+    assert_bloodcrawler_db(db_path) catch {
         Error { message, .. } => return mcp.Tool.Result.error(message)
         err => return mcp.Tool.Result.error("failed to inspect crawl DB '${args.db_path}': ${std.text.show(err)}")
     }
@@ -541,7 +541,7 @@ priv fn mcp_run_enrich_tool(
         http.DnsLookup,
         http.Client.Reactor(rcfg),
         http.Client.Decompress(16_777_216),
-        http.Client.DefaultHeader("User-Agent", "BleedingFrog/${TOOL_VERSION}"),
+        http.Client.DefaultHeader("User-Agent", "Bloodcrawler/${TOOL_VERSION}"),
     } {
         let sum = enrich_crawl_db(db_path, config) catch {
             Error { message, .. } => return mcp.Tool.Result.error(message)
@@ -658,23 +658,23 @@ pub fn build_mcp_catalog_with_policy(policy: McpSecurityPolicy) -> mcp.Catalog f
     )?
 
     let tools: Vec<mcp.Tool> = [
-        mcp.Tool.new("bleedingfrog_crawl", "Crawl a website (or URL list, or --resume snapshot) into confined streaming SQLite with 55 SEO+GEO+Security+Performance checks.", move s_crawl),
-        mcp.Tool.new("bleedingfrog_enrich", "Enrich a confined crawl snapshot with Google PageSpeed Insights / CrUX CWV, GSC, GA4, and Ahrefs (live API or CSV import).", move s_enrich),
-        mcp.Tool.new("bleedingfrog_triage", "Collapse thousands of raw issues into PageRank x traffic-weighted root-cause fix clusters with concrete recommendations.", move s_triage),
-        mcp.Tool.new("bleedingfrog_score", "Compute 5-axis 0-100 Site Health & GEO Scorecard, latency p50/p95/p99, citability stats, and URL template breakdown.", move s_score),
-        mcp.Tool.new("bleedingfrog_link_ops", "Recommend high-ROI internal links from top-PageRank donor pages to topically related orphan/underlinked pages.", move s_link_ops),
-        mcp.Tool.new("bleedingfrog_report", "Generate an executive Markdown + Mermaid site architecture & triage intelligence report from a crawl .db.", move s_report),
-        mcp.Tool.new("bleedingfrog_issues", "Read and filter deterministic SEO+GEO audit issues (JSON or SARIF 2.1.0) from a Bleeding Frog .db file.", move s_issues),
-        mcp.Tool.new("bleedingfrog_diff", "Compute SEO/GEO/link regressions between two Bleeding Frog .db snapshots.", move s_diff),
-        mcp.Tool.new("bleedingfrog_graph", "Compute PageRank, click-depth histogram, Tarjan SCCs, and orphan pages from a .db file.", move s_graph),
-        mcp.Tool.new("bleedingfrog_query", "Execute a bounded read-only SQL query against a verified Bleeding Frog .db snapshot and return JSON rows.", move s_query),
-        mcp.Tool.new("bleedingfrog_export", "Export a crawl table (pages, issues, edges, hreflangs, custom, redirects, llms_links, vitals, enrichments) as safe RFC 4180 CSV or JSONL.", move s_export),
-        mcp.Tool.new("bleedingfrog_ai_access", "Inspect robots.txt AI-bot access (GPTBot, ClaudeBot, PerplexityBot, OAI-SearchBot) and parsed llms.txt.", move s_ai),
+        mcp.Tool.new("bloodcrawler_crawl", "Crawl a website (or URL list, or --resume snapshot) into confined streaming SQLite with 55 SEO+GEO+Security+Performance checks.", move s_crawl),
+        mcp.Tool.new("bloodcrawler_enrich", "Enrich a confined crawl snapshot with Google PageSpeed Insights / CrUX CWV, GSC, GA4, and Ahrefs (live API or CSV import).", move s_enrich),
+        mcp.Tool.new("bloodcrawler_triage", "Collapse thousands of raw issues into PageRank x traffic-weighted root-cause fix clusters with concrete recommendations.", move s_triage),
+        mcp.Tool.new("bloodcrawler_score", "Compute 5-axis 0-100 Site Health & GEO Scorecard, latency p50/p95/p99, citability stats, and URL template breakdown.", move s_score),
+        mcp.Tool.new("bloodcrawler_link_ops", "Recommend high-ROI internal links from top-PageRank donor pages to topically related orphan/underlinked pages.", move s_link_ops),
+        mcp.Tool.new("bloodcrawler_report", "Generate an executive Markdown + Mermaid site architecture & triage intelligence report from a crawl .db.", move s_report),
+        mcp.Tool.new("bloodcrawler_issues", "Read and filter deterministic SEO+GEO audit issues (JSON or SARIF 2.1.0) from a bloodcrawler .db file.", move s_issues),
+        mcp.Tool.new("bloodcrawler_diff", "Compute SEO/GEO/link regressions between two bloodcrawler .db snapshots.", move s_diff),
+        mcp.Tool.new("bloodcrawler_graph", "Compute PageRank, click-depth histogram, Tarjan SCCs, and orphan pages from a .db file.", move s_graph),
+        mcp.Tool.new("bloodcrawler_query", "Execute a bounded read-only SQL query against a verified bloodcrawler .db snapshot and return JSON rows.", move s_query),
+        mcp.Tool.new("bloodcrawler_export", "Export a crawl table (pages, issues, edges, hreflangs, custom, redirects, llms_links, vitals, enrichments) as safe RFC 4180 CSV or JSONL.", move s_export),
+        mcp.Tool.new("bloodcrawler_ai_access", "Inspect robots.txt AI-bot access (GPTBot, ClaudeBot, PerplexityBot, OAI-SearchBot) and parsed llms.txt.", move s_ai),
     ]
     mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
 }
 
-/// Parse operator security flags for `bleedingfrog mcp [OPTIONS]`.
+/// Parse operator security flags for `bloodcrawler mcp [OPTIONS]`.
 pub fn parse_mcp_policy_args(args: [str]) -> McpSecurityPolicy fails { Error } {
     let policy = McpSecurityPolicy {}
     let i: u64 = 0
@@ -702,7 +702,7 @@ pub fn parse_mcp_policy_args(args: [str]) -> McpSecurityPolicy fails { Error } {
             policy.max_pages_cap = parse_u64_flag(a, args[i + 1])?
             i += 2
         } else {
-            fail Error.invalid_input("unknown `bleedingfrog mcp` flag '$a'")
+            fail Error.invalid_input("unknown `bloodcrawler mcp` flag '$a'")
         }
     }
     policy
@@ -720,9 +720,9 @@ priv fn mcp_run_query_tool(args: McpQueryArgs, policy: McpSecurityPolicy) -> mcp
         .Ok(v) => v,
         .Err(msg) => return mcp.Tool.Result.error(msg),
     }
-    assert_bleedingfrog_db(p) catch {
+    assert_bloodcrawler_db(p) catch {
         Error { message, .. } => return mcp.Tool.Result.error(message)
-        err => return mcp.Tool.Result.error("failed to verify Bleeding Frog DB '${args.db_path}': ${std.text.show(err)}")
+        err => return mcp.Tool.Result.error("failed to verify bloodcrawler DB '${args.db_path}': ${std.text.show(err)}")
     }
     let js = query_db_json_bounded(p, args.sql, policy.max_query_rows, policy.max_query_bytes) catch {
         Error { message, .. } => return mcp.Tool.Result.error(message)
@@ -735,29 +735,29 @@ priv fn mcp_run_query_tool(args: McpQueryArgs, policy: McpSecurityPolicy) -> mcp
 pub fn run_mcp_stdio_with_args(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let policy = parse_mcp_policy_args(args) catch {
         Error { message, .. } => {
-            std.sys.Stdio.eprintln("bleedingfrog mcp: $message")
+            std.sys.Stdio.eprintln("bloodcrawler mcp: $message")
             return ExitCode.Usage
         }
     }
     try {
         let catalog = build_mcp_catalog_with_policy(policy)?
-        let session = mcp.Session.new(mcp.Session.Config.new("bleedingfrog", TOOL_VERSION.clone()), move catalog)?
+        let session = mcp.Session.new(mcp.Session.Config.new("bloodcrawler", TOOL_VERSION.clone()), move catalog)?
         let runner = mcp.stdio.Runner.new()
 
         while runner.next(mut session)? is .Some(event) {
             match move event {
                 .CallTool(call) => {
-                    let result = if call.name == "bleedingfrog_crawl" {
+                    let result = if call.name == "bloodcrawler_crawl" {
                         match try call.decode<McpCrawlArgs>() {
                             .Ok(cargs) => mcp_run_crawl_tool(cargs, policy),
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),
                         }
-                    } else if call.name == "bleedingfrog_enrich" {
+                    } else if call.name == "bloodcrawler_enrich" {
                         match try call.decode<McpEnrichArgs>() {
                             .Ok(eargs) => mcp_run_enrich_tool(eargs, policy),
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),
                         }
-                    } else if call.name == "bleedingfrog_triage" {
+                    } else if call.name == "bloodcrawler_triage" {
                         match try call.decode<McpTriageArgs>() {
                             .Ok(targs) => match mcp_resolve_db(policy, targs.db_path) {
                                 .Ok(p) => match try compute_triage_report(p, targs.top_n ?? 15) {
@@ -768,7 +768,7 @@ pub fn run_mcp_stdio_with_args(args: [str]) -> ExitCode needs { std.sys.Fs, std.
                             },
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),
                         }
-                    } else if call.name == "bleedingfrog_score" {
+                    } else if call.name == "bloodcrawler_score" {
                         match try call.decode<McpScoreArgs>() {
                             .Ok(sargs) => match mcp_resolve_db(policy, sargs.db_path) {
                                 .Ok(p) => match try compute_scorecard(p) {
@@ -779,7 +779,7 @@ pub fn run_mcp_stdio_with_args(args: [str]) -> ExitCode needs { std.sys.Fs, std.
                             },
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),
                         }
-                    } else if call.name == "bleedingfrog_link_ops" {
+                    } else if call.name == "bloodcrawler_link_ops" {
                         match try call.decode<McpLinkOpsArgs>() {
                             .Ok(largs) => match mcp_resolve_db(policy, largs.db_path) {
                                 .Ok(p) => match try compute_link_opportunities(p, largs.limit ?? 20, largs.no_page_text ?? true) {
@@ -790,7 +790,7 @@ pub fn run_mcp_stdio_with_args(args: [str]) -> ExitCode needs { std.sys.Fs, std.
                             },
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),
                         }
-                    } else if call.name == "bleedingfrog_report" {
+                    } else if call.name == "bloodcrawler_report" {
                         match try call.decode<McpReportArgs>() {
                             .Ok(rargs) => match mcp_resolve_db(policy, rargs.db_path) {
                                 .Ok(p) => match try generate_markdown_report(p, rargs.no_page_text ?? true) {
@@ -801,7 +801,7 @@ pub fn run_mcp_stdio_with_args(args: [str]) -> ExitCode needs { std.sys.Fs, std.
                             },
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),
                         }
-                    } else if call.name == "bleedingfrog_issues" {
+                    } else if call.name == "bloodcrawler_issues" {
                         match try call.decode<McpIssuesArgs>() {
                             .Ok(iargs) => match mcp_resolve_db(policy, iargs.db_path) {
                                 .Ok(p) => match try load_issues_report(p, iargs.severity, iargs.code, iargs.limit ?? 200, iargs.no_page_text ?? true) {
@@ -817,7 +817,7 @@ pub fn run_mcp_stdio_with_args(args: [str]) -> ExitCode needs { std.sys.Fs, std.
                             },
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),
                         }
-                    } else if call.name == "bleedingfrog_diff" {
+                    } else if call.name == "bloodcrawler_diff" {
                         match try call.decode<McpDiffArgs>() {
                             .Ok(dargs) => match mcp_resolve_db(policy, dargs.old_db) {
                                 .Ok(p_old) => match mcp_resolve_db(policy, dargs.new_db) {
@@ -831,7 +831,7 @@ pub fn run_mcp_stdio_with_args(args: [str]) -> ExitCode needs { std.sys.Fs, std.
                             },
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),
                         }
-                    } else if call.name == "bleedingfrog_graph" {
+                    } else if call.name == "bloodcrawler_graph" {
                         match try call.decode<McpGraphArgs>() {
                             .Ok(gargs) => match mcp_resolve_db(policy, gargs.db_path) {
                                 .Ok(p) => match try compute_graph_report(p, gargs.top_n ?? 20) {
@@ -842,12 +842,12 @@ pub fn run_mcp_stdio_with_args(args: [str]) -> ExitCode needs { std.sys.Fs, std.
                             },
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),
                         }
-                    } else if call.name == "bleedingfrog_query" {
+                    } else if call.name == "bloodcrawler_query" {
                         match try call.decode<McpQueryArgs>() {
                             .Ok(qargs) => mcp_run_query_tool(qargs, policy),
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),
                         }
-                    } else if call.name == "bleedingfrog_export" {
+                    } else if call.name == "bloodcrawler_export" {
                         match try call.decode<McpExportArgs>() {
                             .Ok(xargs) => match mcp_resolve_db(policy, xargs.db_path) {
                                 .Ok(p) => {
@@ -865,7 +865,7 @@ pub fn run_mcp_stdio_with_args(args: [str]) -> ExitCode needs { std.sys.Fs, std.
                             },
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),
                         }
-                    } else if call.name == "bleedingfrog_ai_access" {
+                    } else if call.name == "bloodcrawler_ai_access" {
                         match try call.decode<McpAiAccessArgs>() {
                             .Ok(aargs) => mcp_run_ai_access_tool(aargs, policy),
                             .Err(bad) => mcp.Tool.Result.error(bad.format()),
@@ -881,11 +881,11 @@ pub fn run_mcp_stdio_with_args(args: [str]) -> ExitCode needs { std.sys.Fs, std.
         ExitCode.Ok
     } catch {
         mcp.Error { message, .. } => {
-            std.sys.Stdio.eprintln("bleedingfrog mcp: $message")
+            std.sys.Stdio.eprintln("bloodcrawler mcp: $message")
             ExitCode.GateFailed
         }
         mcp.stdio.Error { message, .. } => {
-            std.sys.Stdio.eprintln("bleedingfrog mcp stdio: $message")
+            std.sys.Stdio.eprintln("bloodcrawler mcp stdio: $message")
             ExitCode.GateFailed
         }
     }

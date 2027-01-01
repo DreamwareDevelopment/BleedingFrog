@@ -1,6 +1,6 @@
 /// Content fingerprinting (exact FNV-1a normalized hash, 64-bit 3-shingle SimHash),
 /// Flesch readability scoring, and BCP 47 `hreflang` code validation.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Compute a 64-bit 3-word-shingle SimHash over normalized visible page words.
 /// Uses a stack-allocated 64-lane accumulator (`[i64; 64]`) and reusable shingle buffer.

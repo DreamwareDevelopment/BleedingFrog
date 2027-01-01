@@ -1,5 +1,5 @@
-/// CLI subcommand `bleedingfrog enrich <DB>` joining PSI/CrUX, GSC, GA4, and Ahrefs data.
-namespace bleedingfrog
+/// CLI subcommand `bloodcrawler enrich <DB>` joining PSI/CrUX, GSC, GA4, and Ahrefs data.
+namespace bloodcrawler
 
 priv fn cmd_enrich(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
     let db_path = ""
@@ -71,7 +71,7 @@ priv fn cmd_enrich(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, s
     }
 
     if db_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog enrich <DB> [--psi] [--gsc-site ...|--gsc-csv ...] [--ga4-property ...|--ga4-csv ...] [--ahrefs-target ...|--ahrefs-csv ...] [--json]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler enrich <DB> [--psi] [--gsc-site ...|--gsc-csv ...] [--ga4-property ...|--ga4-csv ...] [--ahrefs-target ...|--ahrefs-csv ...] [--json]")
         return ExitCode.Usage
     }
     apply_enrich_env_defaults(mut config)
@@ -85,7 +85,7 @@ priv fn cmd_enrich(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, s
         http.DnsLookup,
         http.Client.Reactor(rcfg),
         http.Client.Decompress(16_777_216),
-        http.Client.DefaultHeader("User-Agent", "BleedingFrog/${TOOL_VERSION}"),
+        http.Client.DefaultHeader("User-Agent", "Bloodcrawler/${TOOL_VERSION}"),
     } {
         let sum = enrich_crawl_db(db_path, config) catch {
             Error { message, .. } => { std.sys.Stdio.eprintln("error: $message"); return ExitCode.Usage }
@@ -94,7 +94,7 @@ priv fn cmd_enrich(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, s
         if emit_json {
             std.sys.Stdio.write_out("${std.json.encode(sum)}\n")?
         } else {
-            std.sys.Stdio.write_out("Bleeding Frog enrichment complete: ${sum.db_path}\n")?
+            std.sys.Stdio.write_out("bloodcrawler enrichment complete: ${sum.db_path}\n")?
             std.sys.Stdio.write_out("  Enriched pages: ${sum.pages_enriched} (PSI/CrUX=${sum.psi_pages}, GSC=${sum.gsc_matched}, GA4=${sum.ga4_matched}, Ahrefs=${sum.ahrefs_matched})\n")?
             std.sys.Stdio.write_out("  CWV issues:     ${sum.cwv_issues_added}\n")?
             for w in sum.warnings {

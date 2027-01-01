@@ -1,12 +1,12 @@
 /// Core algebraic domain enums and serializable data records shared across
 /// parsing, crawling, SQLite storage, auditing, intelligence, MCP, and CLI layers.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// SQLite snapshot schema version written to `crawl_meta.schema_version`.
 pub const SCHEMA_VERSION: str = "1"
 
-/// Semantic version of the `bleedingfrog` binary and MCP server.
-pub const TOOL_VERSION: str = "0.1.1"
+/// Semantic version of the `bloodcrawler` binary and MCP server.
+pub const TOOL_VERSION: str = "0.2.0"
 
 /// Deterministic process exit codes emitted by the CLI.
 @derive(Copy, std.Eq, std.Show)
@@ -175,7 +175,7 @@ pub fn CustomMatchKind.as_str(kind: CustomMatchKind) -> str {
     }
 }
 
-/// Whitelisted SQLite tables supported by `bleedingfrog export`.
+/// Whitelisted SQLite tables supported by `bloodcrawler export`.
 @derive(Copy, std.Eq, std.Show)
 pub enum ExportTable {
     Pages
@@ -242,7 +242,7 @@ pub fn ExportTable.is_prose_column(table: ExportTable, col: str) -> bool {
     }
 }
 
-/// Output format supported by `bleedingfrog export`.
+/// Output format supported by `bloodcrawler export`.
 @derive(Copy, std.Eq, std.Show)
 pub enum ExportFormat {
     Csv
@@ -257,7 +257,7 @@ pub fn ExportFormat.from_str(raw: str) -> Option<ExportFormat> {
     else { .None }
 }
 
-/// Output format supported by `bleedingfrog issues`.
+/// Output format supported by `bloodcrawler issues`.
 @derive(Copy, std.Eq, std.Show)
 pub enum IssuesFormat {
     Text

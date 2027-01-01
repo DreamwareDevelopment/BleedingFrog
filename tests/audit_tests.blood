@@ -1,6 +1,6 @@
 /// Deterministic tests for all audit rules, SARIF 2.1.0, RFC 4180 CSV/JSONL export & redaction,
 /// SQLite query helpers, and typed `Error` validation.
-namespace bleedingfrog
+namespace bloodcrawler
 
 test "audit: canonical chain (A -> B -> C) and canonical non-200 detection" {
     provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
@@ -319,7 +319,7 @@ test "audit: SARIF 2.1.0 formatter emits valid decodable SARIF JSON with rules a
             defer std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("tempdir cleanup failed") }
             let db_path = std.path.join(td.path(), "sarif.db")
             let config = CrawlConfig.for_url("https://demo.test/").with_max_pages(20).with_concurrency(2).with_delay_ms(0)
-            assert config.user_agent == "BleedingFrog/0.1 (+https://github.com/DreamwareDevelopment/BleedingFrog)"
+            assert config.user_agent == "Bloodcrawler/0.2 (+https://github.com/DreamwareDevelopment/bloodcrawler)"
             let snap = run_crawl(config)?
             save_crawl_snapshot(db_path, true, snap)?
 
@@ -327,8 +327,8 @@ test "audit: SARIF 2.1.0 formatter emits valid decodable SARIF JSON with rules a
             let sarif = format_issues_sarif(rep)
             assert sarif.contains("\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\"")
             assert sarif.contains("\"version\":\"2.1.0\"")
-            assert sarif.contains("\"Bleeding Frog\"")
-            assert sarif.contains("\"informationUri\":\"https://github.com/DreamwareDevelopment/BleedingFrog\"")
+            assert sarif.contains("\"bloodcrawler\"")
+            assert sarif.contains("\"informationUri\":\"https://github.com/DreamwareDevelopment/bloodcrawler\"")
             assert sarif.contains("\"artifactLocation\"")
             let parsed = std.json.decode<std.json.Value>(sarif)?
             assert parsed is .Object { .. }

@@ -1,5 +1,5 @@
 /// JSON-LD structured data extractor and Schema.org required-property validator.
-namespace bleedingfrog
+namespace bloodcrawler
 
 priv fn json_obj_has_nonempty(keys: buf<str>, values: buf<std.json.Value>, want: str) -> bool {
     let n = keys.len()

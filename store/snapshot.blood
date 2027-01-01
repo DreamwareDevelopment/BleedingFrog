@@ -1,6 +1,6 @@
 /// Atomic SQLite 3 snapshot writer ([[save_crawl_snapshot]]) and `--resume` hydrator
 /// ([[load_resume_state]]) over `pkg/bsqlite`.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Canonical 61-column projection for decoding [[PageRecord]] rows across snapshot & streaming resume.
 pub const PAGES_SELECT_COLS: str = "id, url, final_url, url_template, status, fetch_error, transport, content_type, html_bytes, fetch_ms, depth, in_sitemap, indexable, index_block_reason, canonical, canonical_mismatch, meta_robots, x_robots_tag, lang, title, title_len, description, desc_len, og_title, og_image, twitter_card, rel_next, rel_prev, h1_count, h1_json, h2_json, heading_skipped, word_count, text_ratio_bps, readability_bps, tokens_est, tables_count, lists_count, code_blocks, blockquotes_count, has_time_tag, img_count, img_missing_alt, img_missing_dims, mixed_content_count, form_count, has_schema, schema_types_json, schema_warnings_json, schema_error_count, hsts, csp, xcto, xfo, referrer_policy, cache_control, ai_blocked_bots, exact_text_hash, simhash64, inbound_count, outbound_count"

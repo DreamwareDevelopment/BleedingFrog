@@ -1,6 +1,6 @@
 /// Shared link-graph analytics (`pkg/graph`): packed `u32` Compressed Sparse Row (CSR)
 /// PageRank power-iteration kernel, CSR BFS click-depth traversal, Tarjan SCCs, and orphan detection.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Flat packed Compressed Sparse Row (CSR) directed graph (4 bytes/edge + 8 bytes/node).
 pub struct CsrGraph {

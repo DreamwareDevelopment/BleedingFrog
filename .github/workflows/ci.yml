@@ -44,14 +44,14 @@ jobs:
           blood check
           blood lint
           blood lint --dead \
-            --entry bleedingfrog.main \
-            --entry bleedingfrog.bench_html_extract \
-            --entry bleedingfrog.bench_html_css_selectors \
-            --entry bleedingfrog.bench_simhash64 \
-            --entry bleedingfrog.bench_url_normalize \
-            --entry bleedingfrog.bench_robots_match \
-            --entry bleedingfrog.bench_url_fingerprint_128 \
-            --entry bleedingfrog.bench_csr_pagerank
+            --entry bloodcrawler.main \
+            --entry bloodcrawler.bench_html_extract \
+            --entry bloodcrawler.bench_html_css_selectors \
+            --entry bloodcrawler.bench_simhash64 \
+            --entry bloodcrawler.bench_url_normalize \
+            --entry bloodcrawler.bench_robots_match \
+            --entry bloodcrawler.bench_url_fingerprint_128 \
+            --entry bloodcrawler.bench_csr_pagerank
 
       - name: Run offline test suite (native + --guard + --release --asan)
         run: |
@@ -61,8 +61,8 @@ jobs:
 
       - name: Build release binary & CLI smoke test
         run: |
-          blood build --release bleedingfrog.main -o bleedingfrog
-          ls -lh bleedingfrog
-          ./bleedingfrog version
-          ./bleedingfrog help > /dev/null
+          blood build --release bloodcrawler.main -o bloodcrawler
+          ls -lh bloodcrawler
+          ./bloodcrawler version
+          ./bloodcrawler help > /dev/null
           sh -n install.sh

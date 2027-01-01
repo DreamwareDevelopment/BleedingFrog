@@ -1,6 +1,6 @@
 /// RFC 4180 CSV exporter (backed by first-party `pkg/csv`), JSONL exporter (backed by
 /// `std.json.push_str`), and read-only SQL query runners (`JSON` and `TSV`).
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r` prefixes) in untrusted CSV text cells.
 pub fn neutralize_csv_formula(field: str) -> str {

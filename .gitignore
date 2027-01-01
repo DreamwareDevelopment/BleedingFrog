@@ -2,7 +2,7 @@
 .blood/
 
 # Built binaries
-/bleedingfrog
+/bloodcrawler
 /target/
 *.exe
 

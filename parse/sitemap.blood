@@ -1,6 +1,6 @@
 /// Bounded sitemap.xml, sitemapindex, plain-text sitemap parser (`pkg/xml.Scanner`),
 /// and XML-escaped clean sitemap.xml generator.
-namespace bleedingfrog
+namespace bloodcrawler
 
 @derive(std.Eq, std.Show, std.Json)
 pub struct SitemapEntry {

@@ -1,5 +1,5 @@
 /// RFC 9309 robots.txt parser, AI-bot access evaluator, and llmstxt.org (`llms.txt`) parser/validator.
-namespace bleedingfrog
+namespace bloodcrawler
 
 @derive(std.Eq, std.Show, std.Json)
 pub struct RobotsRule {

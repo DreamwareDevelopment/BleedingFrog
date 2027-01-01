@@ -1,7 +1,7 @@
 /// Continuous multi-worker BFS, `--resume`, and List Mode crawl engine with lock-free parallel
 /// HTML/CSS/regex extraction, concurrent sitemapindex expansion, `llms.txt` link verification,
 /// and [[Browser]] effect integration for `--diff-js`.
-namespace bleedingfrog
+namespace bloodcrawler
 
 priv struct FrontierItem {
     url: str
@@ -73,7 +73,7 @@ priv fn agent_token_from_ua(ua: str) -> str {
     let slash = trimmed.find("/") catch { std.NotFound {} => trimmed.len() }
     let space = trimmed.find(" ") catch { std.NotFound {} => trimmed.len() }
     let end = if slash < space { slash } else { space }
-    if end == 0 { "BleedingFrog" } else { trimmed[0..end].clone() }
+    if end == 0 { "Bloodcrawler" } else { trimmed[0..end].clone() }
 }
 
 priv fn blocked_ai_bots_csv(doc: RobotsDoc, path_q: str) -> str {

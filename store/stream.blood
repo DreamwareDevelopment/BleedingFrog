@@ -4,7 +4,7 @@
 /// - Disk-backed chunked frontier queue spill & refill ([[refill_frontier_chunk]])
 /// - Streaming SQL + compact-projection post-crawl finalizer ([[finalize_streamed_db]]) delegating
 ///   all 55 crawl audit checks directly to `audit/rules.blood` for exact in-memory parity.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Maximum frontier URLs retained in RAM before overflow spills to SQLite `frontier_queue`.
 pub const FRONTIER_RAM_CAP: u64 = 4_096

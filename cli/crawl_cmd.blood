@@ -1,5 +1,5 @@
 /// CLI subcommands that perform live network operations (`crawl`, `ai-access`).
-namespace bleedingfrog
+namespace bloodcrawler
 
 priv fn cmd_crawl(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
     let config = CrawlConfig.for_url("")
@@ -249,7 +249,7 @@ priv fn cmd_crawl(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, st
     }
 
     if config.seed_url.is_empty() && config.list_urls.is_empty() && config.resume_from is .None {
-        std.sys.Stdio.eprintln("usage: bleedingfrog crawl <URL> [OPTIONS] (or --urls-file <PATH> or --resume <DB>)")
+        std.sys.Stdio.eprintln("usage: bloodcrawler crawl <URL> [OPTIONS] (or --urls-file <PATH> or --resume <DB>)")
         return ExitCode.Usage
     }
 
@@ -339,7 +339,7 @@ priv fn cmd_crawl(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, st
                 "complete (graph usable)"
             }
             let pps = if elapsed_ms > 0 { (summary.pages_crawled * 1000) / elapsed_ms } else { summary.pages_crawled }
-            std.sys.Stdio.write_out("Bleeding Frog crawl complete in ${elapsed_ms} ms (${pps} pages/s)\n")?
+            std.sys.Stdio.write_out("bloodcrawler crawl complete in ${elapsed_ms} ms (${pps} pages/s)\n")?
             std.sys.Stdio.write_out("  Target:     ${summary.target} (${summary.mode})\n")?
             std.sys.Stdio.write_out("  Snapshot:   $out_path (schema v${SCHEMA_VERSION}, WAL streaming)\n")?
             std.sys.Stdio.write_out("  Coverage:   ${summary.pages_crawled} crawled / ${summary.pages_discovered} discovered — $trunc_label\n")?
@@ -387,7 +387,7 @@ priv fn cmd_ai_access(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock
         }
     }
     if url.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog ai-access <URL> [--json] [--browser-fallback]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler ai-access <URL> [--json] [--browser-fallback]")
         return ExitCode.Usage
     }
 

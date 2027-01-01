@@ -1,8 +1,8 @@
-/// Typed recoverable error definitions for `bleedingfrog`, following the Blood
+/// Typed recoverable error definitions for `bloodcrawler`, following the Blood
 /// `Error` / `Error.Kind` companion convention.
-namespace bleedingfrog
+namespace bloodcrawler
 
-/// Broad category of a recoverable `bleedingfrog.Error`.
+/// Broad category of a recoverable `bloodcrawler.Error`.
 @derive(Copy, std.Eq, std.Show)
 pub enum Error.Kind {
     /// Seed URL, flag value, or table selector is syntactically invalid.
@@ -17,7 +17,7 @@ pub enum Error.Kind {
     InternalState
 }
 
-/// Typed recoverable failure raised by `bleedingfrog` APIs.
+/// Typed recoverable failure raised by `bloodcrawler` APIs.
 @derive(std.Eq, std.Show)
 pub struct Error {
     pub kind: Error.Kind

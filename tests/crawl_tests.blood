@@ -1,5 +1,5 @@
 /// Offline end-to-end crawler tests using `http.Client.Stub` and `Browser.Stub` / `Browser.Unavailable`.
-namespace bleedingfrog
+namespace bloodcrawler
 
 test "crawl: multi-worker spider, nofollow, broken images, custom grep/extract, export, and diff" {
     provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {

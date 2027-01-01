@@ -1,5 +1,5 @@
 /// CLI snapshot data & CI subcommands (`issues`, `diff`, `graph`, `query`, `export`).
-namespace bleedingfrog
+namespace bloodcrawler
 
 priv fn cmd_issues(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let db_path = ""
@@ -54,7 +54,7 @@ priv fn cmd_issues(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } 
         }
     }
     if db_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog issues <DB> [--format text|json|sarif] [OPTIONS]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler issues <DB> [--format text|json|sarif] [OPTIONS]")
         return ExitCode.Usage
     }
 
@@ -117,7 +117,7 @@ priv fn cmd_diff(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } fa
         }
     }
     if old_db.is_empty() || new_db.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog diff <OLD.db> <NEW.db> [--json] [--fail-on-regression]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler diff <OLD.db> <NEW.db> [--json] [--fail-on-regression]")
         return ExitCode.Usage
     }
 
@@ -172,7 +172,7 @@ priv fn cmd_graph(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } f
         }
     }
     if db_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog graph <DB> [--top N] [--json]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler graph <DB> [--top N] [--json]")
         return ExitCode.Usage
     }
 
@@ -229,7 +229,7 @@ priv fn cmd_query(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } f
         }
     }
     if db_path.is_empty() || sql.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog query <DB> \"<SQL>\" [--json | --tsv]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler query <DB> \"<SQL>\" [--json | --tsv]")
         return ExitCode.Usage
     }
 
@@ -284,7 +284,7 @@ priv fn cmd_export(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } 
         }
     }
     if db_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog export <DB> [--table pages|issues|edges|redirects|hreflangs|custom|llms_links] [--format csv|jsonl] [-o FILE] [--no-page-text]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler export <DB> [--table pages|issues|edges|redirects|hreflangs|custom|llms_links] [--format csv|jsonl] [-o FILE] [--no-page-text]")
         return ExitCode.Usage
     }
 

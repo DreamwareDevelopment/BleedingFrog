@@ -1,6 +1,6 @@
 /// Pure offline unit tests for URL normalization, robots.txt, llms.txt, sitemaps,
 /// streaming HTML5 extraction, CSS selectors, Schema.org validation, SimHash, and domain enums.
-namespace bleedingfrog
+namespace bloodcrawler
 
 test "parse: url normalization strips fragments, default ports, and tracking params" {
     assert normalize_url("HTTPS://Example.COM:443/docs/?utm_source=x&id=42&fbclid=abc#top", .Tracking) ==
@@ -44,9 +44,9 @@ test "parse: robots.txt RFC 9309 specificity, AI bots, sitemaps, and crawl-delay
     let doc = parse_robots(raw)
     assert doc.sitemaps.len() == 1
     assert doc.sitemaps[0] == "https://example.com/sitemap.xml"
-    assert !robots_is_allowed(doc, "BleedingFrog", "/admin/secret")
-    assert robots_is_allowed(doc, "BleedingFrog", "/admin/public/help")
-    assert robots_crawl_delay_ms(doc, "BleedingFrog") == .Some(2_000)
+    assert !robots_is_allowed(doc, "Bloodcrawler", "/admin/secret")
+    assert robots_is_allowed(doc, "Bloodcrawler", "/admin/public/help")
+    assert robots_crawl_delay_ms(doc, "Bloodcrawler") == .Some(2_000)
 
     let bots = evaluate_ai_bots(doc)
     let gpt_blocked = false
@@ -221,7 +221,7 @@ test "parse: GEO citability metrics (readability, tokens, structured elements, h
       <p>Simple text makes answers clear. Agents parse clean pages fast. Real facts beat fluff. Good data wins search. Build fast tools.</p>
       <table><tr><td>A</td></tr></table>
       <ul><li>One</li><li>Two</li></ul>
-      <pre><code>bleedingfrog crawl https://example.com</code></pre>
+      <pre><code>bloodcrawler crawl https://example.com</code></pre>
       <blockquote>Quoted benchmark result.</blockquote>
     </body></html>
     """
@@ -293,11 +293,11 @@ test "parse: blood-mutate boundary hardening for url_origin, host_in_scope, and 
 test "parse: blood-mutate boundary hardening for robots.txt anchored globs, crawl-delay bounds, and caps" {
     // Crawl-delay bounds: reject negative and > 600s, accept 0 and 600s
     let neg_delay = parse_robots("User-agent: *\nCrawl-delay: -1\n")
-    assert robots_crawl_delay_ms(neg_delay, "BleedingFrog") is .None
+    assert robots_crawl_delay_ms(neg_delay, "Bloodcrawler") is .None
     let huge_delay = parse_robots("User-agent: *\nCrawl-delay: 601\n")
-    assert robots_crawl_delay_ms(huge_delay, "BleedingFrog") is .None
+    assert robots_crawl_delay_ms(huge_delay, "Bloodcrawler") is .None
     let max_delay = parse_robots("User-agent: *\nCrawl-delay: 600\n")
-    assert robots_crawl_delay_ms(max_delay, "BleedingFrog") == .Some(600_000)
+    assert robots_crawl_delay_ms(max_delay, "Bloodcrawler") == .Some(600_000)
 
     // End-anchored `$` patterns and wildcard backtracking
     assert robots_pattern_matches("/exact$", "/exact")

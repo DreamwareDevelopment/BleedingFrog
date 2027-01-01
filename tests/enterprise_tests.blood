@@ -1,11 +1,11 @@
-/// Comprehensive offline tests for Bleeding Frog enterprise & enrichment capabilities:
+/// Comprehensive offline tests for bloodcrawler enterprise & enrichment capabilities:
 /// - Automatic TLS 1.2 fallback & `--no-browser-fallback` opt-out
 /// - SPA rendering + `blood-browser` lab Web Vitals JSON parsing & persistence
 /// - RFC 6265 CookieJar (Netscape/JSON/key-val), Basic/Bearer auth, `--login-url` session bootstrap
 /// - Proxy URL parsing, `NO_PROXY` matching, and fail-closed proxy enforcement
 /// - Compact 128-bit `SeenUrlSet`, packed `u32` CSR PageRank/BFS, and streaming WAL + chunked frontier
 /// - Enrichment engine (PSI/CrUX, GSC, GA4, Ahrefs live API + CSV), CWV rules, and triage/report boost
-namespace bleedingfrog
+namespace bloodcrawler
 
 test "crawl: automatic TLS 1.2 fallback recovers by default and honors browser_fallback=false opt-out" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -189,7 +189,7 @@ test "proxy: proxy parser, NO_PROXY suffix matching, and fail-closed proxy enfor
 
     let wire = build_http_proxy_request_wire(
         "http://target.test/page",
-        "BleedingFrog/0.1",
+        "Bloodcrawler/0.2",
         [("X-Custom", "1")],
         .Some("Basic YWxpY2U6c2VjcmV0"),
     ) ?? ""

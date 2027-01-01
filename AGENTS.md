@@ -1,6 +1,6 @@
-# Bleeding Frog — Blood Package Guide (`bleedingfrog` `0.1.1`)
+# bloodcrawler — Blood Package Guide (`bloodcrawler` `0.2.0`)
 
-This is a Blood `0.0.28` package (`package.blood`, `blood-lint.json`, and 46 `.blood` modules all sharing `namespace bleedingfrog`).
+This is a Blood `0.0.28` package (`package.blood`, `blood-lint.json`, and 46 `.blood` modules all sharing `namespace bloodcrawler`).
 
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 
@@ -52,17 +52,17 @@ Run after every edit (no live network required):
 blood check
 blood lint
 blood lint --dead \
-  --entry bleedingfrog.main \
-  --entry bleedingfrog.bench_html_extract \
-  --entry bleedingfrog.bench_html_css_selectors \
-  --entry bleedingfrog.bench_simhash64 \
-  --entry bleedingfrog.bench_url_normalize \
-  --entry bleedingfrog.bench_robots_match \
-  --entry bleedingfrog.bench_url_fingerprint_128 \
-  --entry bleedingfrog.bench_csr_pagerank
+  --entry bloodcrawler.main \
+  --entry bloodcrawler.bench_html_extract \
+  --entry bloodcrawler.bench_html_css_selectors \
+  --entry bloodcrawler.bench_simhash64 \
+  --entry bloodcrawler.bench_url_normalize \
+  --entry bloodcrawler.bench_robots_match \
+  --entry bloodcrawler.bench_url_fingerprint_128 \
+  --entry bloodcrawler.bench_csr_pagerank
 blood test --show-output
 blood test --guard
 blood test --release --asan
 blood bench --samples 10
-blood build --release bleedingfrog.main -o bleedingfrog
+blood build --release bloodcrawler.main -o bloodcrawler
 ```

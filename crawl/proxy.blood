@@ -1,7 +1,7 @@
 /// HTTP/HTTPS/SOCKS5 proxy specification parser, `NO_PROXY` host matcher, and native Blood
 /// HTTP/1.1 forward-proxy client (`std.sys.Net` + `std.sys.Dns`) with fail-closed HTTPS/SOCKS5
 /// delegation through [[Browser]].
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Parsed proxy endpoint and optional pre-encoded `Proxy-Authorization: Basic ...` header value.
 @derive(std.Eq, std.Show)

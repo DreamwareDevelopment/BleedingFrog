@@ -8,7 +8,7 @@
 /// - SEC-BF-07: CSV formula injection neutralization
 /// - SEC-BF-08: --no-page-text redaction, Mermaid fence escape, llms.txt sanitization, UTF-8 boundary safety
 /// - SEC-BF-11/13: Parser/MCP resource caps & --resume cookie seed resolution
-namespace bleedingfrog
+namespace bloodcrawler
 
 test "security: SSRF and cleartext policy blocks http://, private IPs, localhost, and file:// before Browser.render" {
     // normalize_seed_url refuses cleartext http:// unless allow_http == true
@@ -266,25 +266,25 @@ test "security: MCP path confinement, non-SQLite overwrite guard, DB verificatio
         assert (try assert_safe_overwrite_sqlite_target(inside_txt)).is_err()
         assert (try assert_safe_overwrite_sqlite_target(std.path.join(root, "fresh.db"))).is_ok()
 
-        // Arbitrary non-BleedingFrog SQLite DB is rejected by assert_bleedingfrog_db
+        // Arbitrary non-bloodcrawler SQLite DB is rejected by assert_bloodcrawler_db
         let foreign_db_path = std.path.join(root, "chrome_cookies.db")
         {
             let fdb = bsqlite.Database.open_rw(foreign_db_path)?
             defer bsqlite.Database.close(move fdb)
             let _ = fdb.exec("CREATE TABLE cookies (host TEXT, val TEXT); INSERT INTO cookies VALUES ('bank.com', 'tok');")?
         }
-        let foreign_check: Option<()> = try assert_bleedingfrog_db(foreign_db_path)
+        let foreign_check: Option<()> = try assert_bloodcrawler_db(foreign_db_path)
         assert foreign_check is .None
         // Real SQLite file is permitted for overwrite check, while non-SQLite is not
         assert (try assert_safe_overwrite_sqlite_target(foreign_db_path)).is_ok()
 
-        // Genuine Bleeding Frog DB passes assert_bleedingfrog_db and enforces query_db_json_bounded
+        // Genuine bloodcrawler DB passes assert_bloodcrawler_db and enforces query_db_json_bounded
         let bf_db = std.path.join(root, "crawl.db")
         let routes = build_full_stub_routes(false)
         provide { http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
             let _ = run_crawl_to_db(CrawlConfig.for_url("https://demo.test/").with_max_pages(10).with_concurrency(1).with_delay_ms(0), bf_db)?
         }
-        let bf_check: Option<()> = try assert_bleedingfrog_db(bf_db)
+        let bf_check: Option<()> = try assert_bloodcrawler_db(bf_db)
         assert bf_check is .Some(_)
         let too_big: Option<str> = try query_db_json_bounded(bf_db, "SELECT url FROM pages;", 1, 10)
         assert too_big is .None
@@ -336,7 +336,7 @@ test "security: --no-page-text redacts untrusted text, hardens Mermaid/llms.txt,
 
         // Report with no_page_text=true must NOT panic on multibyte UTF-8 scope > 80 bytes and must exclude title tokens
         let md = generate_markdown_report(db_path, true)?
-        assert md.contains("Bleeding Frog Site Intelligence Report")
+        assert md.contains("bloodcrawler Site Intelligence Report")
         assert !md.contains("injectedprompttoken")
 
         // load_issues_report with no_page_text=true redacts geo.llms_txt_broken_link section text
