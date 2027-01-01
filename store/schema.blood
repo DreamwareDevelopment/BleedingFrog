@@ -1,6 +1,6 @@
 /// Portable SQLite 3 (`pkg/bsqlite`) schema v1 DDL, snapshot/resume aggregates,
 /// prepared-statement cleanup helpers, and typed `OutRow` accessors.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Complete in-memory crawl output persisted atomically to SQLite by [[save_crawl_snapshot]].
 pub struct CrawlSnapshot {

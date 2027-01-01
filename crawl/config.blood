@@ -1,6 +1,6 @@
 /// Crawler configuration ([[CrawlConfig]]), fluent builder helpers, upfront regex/CSS validation,
 /// and lock-free per-worker custom search & extraction execution.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Complete configuration for a spider, List Mode, or `--resume` crawl.
 pub struct CrawlConfig {
@@ -21,7 +21,7 @@ pub struct CrawlConfig {
     pub max_retries: u64 = 2
     pub slow_page_ms: u64 = 2_000
     pub large_html_bytes: u64 = 524_288
-    pub user_agent: str = "BleedingFrog/0.1 (+https://github.com/DreamwareDevelopment/BleedingFrog)"
+    pub user_agent: str = "Bloodcrawler/0.2 (+https://github.com/DreamwareDevelopment/bloodcrawler)"
     pub custom_headers: Vec<(str, str)> = []
     pub allow_subdomains: bool = false
     pub strip_query: QueryStripMode = .Tracking
@@ -156,21 +156,21 @@ pub fn redact_url_userinfo(raw: str) -> str {
 }
 
 /// Populate optional crawl credentials/proxy from CLI-only environment variables
-/// (`BLEEDINGFROG_BEARER_TOKEN`, `BLEEDINGFROG_BASIC_AUTH`, `BLEEDINGFROG_PROXY`)
+/// (`BLOODCRAWLER_BEARER_TOKEN`, `BLOODCRAWLER_BASIC_AUTH`, `BLOODCRAWLER_PROXY`)
 /// so operators can avoid exposing secrets in shell history or process `argv`.
 pub fn apply_crawl_env_defaults(mut config: CrawlConfig) needs { std.sys.Env } {
     if config.bearer_token is .None {
-        if std.sys.Env.var("BLEEDINGFROG_BEARER_TOKEN") is .Some(v) {
+        if std.sys.Env.var("BLOODCRAWLER_BEARER_TOKEN") is .Some(v) {
             if !v.is_empty() { config.bearer_token = .Some(v) }
         }
     }
     if config.basic_auth is .None {
-        if std.sys.Env.var("BLEEDINGFROG_BASIC_AUTH") is .Some(v) {
+        if std.sys.Env.var("BLOODCRAWLER_BASIC_AUTH") is .Some(v) {
             if !v.is_empty() { config.basic_auth = .Some(v) }
         }
     }
     if config.proxy_url is .None {
-        if std.sys.Env.var("BLEEDINGFROG_PROXY") is .Some(v) {
+        if std.sys.Env.var("BLOODCRAWLER_PROXY") is .Some(v) {
             if !v.is_empty() { config.proxy_url = .Some(v) }
         }
     }

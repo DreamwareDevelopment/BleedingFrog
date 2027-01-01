@@ -1,6 +1,6 @@
 /// 5-axis 0-100 Site Health & GEO Scorecard (with latency percentiles & URL template rollups)
 /// and topical x PageRank Internal Link Opportunity Recommender.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Per-template rollup entry embedded in [[ScorecardReport.templates]].
 @derive(std.Eq, std.Show, std.Json)

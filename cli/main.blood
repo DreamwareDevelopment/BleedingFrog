@@ -1,5 +1,5 @@
-/// Bleeding Frog CLI entrypoint (`bleedingfrog.main`) and in-process command dispatcher.
-namespace bleedingfrog
+/// bloodcrawler CLI entrypoint (`bloodcrawler.main`) and in-process command dispatcher.
+namespace bloodcrawler
 
 /// Dispatch a parsed CLI argument vector to the matching subcommand and return its [[ExitCode]].
 pub fn dispatch_cli(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -43,13 +43,13 @@ pub fn dispatch_cli(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Clock, 
     } else if cmd == "mcp" {
         run_mcp_stdio_with_args(rest.view_of())
     } else if cmd == "version" || cmd == "--version" || cmd == "-V" {
-        std.sys.Stdio.write_out("bleedingfrog ${TOOL_VERSION}\n")?
+        std.sys.Stdio.write_out("bloodcrawler ${TOOL_VERSION}\n")?
         ExitCode.Ok
     } else if cmd == "help" || cmd == "--help" || cmd == "-h" {
         print_help()?
         ExitCode.Ok
     } else {
-        std.sys.Stdio.eprintln("unknown command '$cmd' (run `bleedingfrog help`)")
+        std.sys.Stdio.eprintln("unknown command '$cmd' (run `bloodcrawler help`)")
         ExitCode.Usage
     }
 }

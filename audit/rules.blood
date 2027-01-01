@@ -4,7 +4,7 @@
 ///
 /// Shared verbatim by both in-memory [[finalize_snapshot]] and streaming WAL [[finalize_streamed_db]]
 /// to guarantee exact parity with zero threshold or payload drift.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Shared threshold and graph flags for per-page audit rule evaluation.
 @derive(Copy, std.Eq, std.Show)

@@ -1,24 +1,24 @@
 /// In-process tests for the 12-tool MCP catalog, CLI flag parsers, and `dispatch_cli`
 /// exit codes & captured stdout/stderr via `std.sys.Stdio.Capture`.
-namespace bleedingfrog
+namespace bloodcrawler
 
 test "mcp: catalog registers all 12 tools with valid JSON schemas" {
     let catalog = build_mcp_catalog_with_policy(McpSecurityPolicy {})?
     let tools = catalog.tools()
     assert tools.len == 12
     let expected: Vec<str> = [
-        "bleedingfrog_crawl",
-        "bleedingfrog_enrich",
-        "bleedingfrog_triage",
-        "bleedingfrog_score",
-        "bleedingfrog_link_ops",
-        "bleedingfrog_report",
-        "bleedingfrog_issues",
-        "bleedingfrog_diff",
-        "bleedingfrog_graph",
-        "bleedingfrog_query",
-        "bleedingfrog_export",
-        "bleedingfrog_ai_access",
+        "bloodcrawler_crawl",
+        "bloodcrawler_enrich",
+        "bloodcrawler_triage",
+        "bloodcrawler_score",
+        "bloodcrawler_link_ops",
+        "bloodcrawler_report",
+        "bloodcrawler_issues",
+        "bloodcrawler_diff",
+        "bloodcrawler_graph",
+        "bloodcrawler_query",
+        "bloodcrawler_export",
+        "bloodcrawler_ai_access",
     ]
     for name in expected {
         let found = for t in tools {
@@ -50,7 +50,7 @@ test "cli: dispatch_cli version, help, and unknown command emit expected stdout 
             let ver_args: Vec<str> = ["version"]
             assert dispatch_cli(ver_args.view_of())? == ExitCode.Ok
             let out = std.sys.Stdio.Capture.stdout_text()?
-            assert out.contains("bleedingfrog ${TOOL_VERSION}")
+            assert out.contains("bloodcrawler ${TOOL_VERSION}")
 
             std.sys.Stdio.Capture.clear_stdout()
             let help_args: Vec<str> = ["help"]

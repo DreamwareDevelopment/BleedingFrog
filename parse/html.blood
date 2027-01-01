@@ -3,7 +3,7 @@
 /// Decodes all 2,231 WHATWG character references via `pkg/html.decode_entities`, evaluates
 /// streaming CSS selectors ([[parse_css_selector]]), validates JSON-LD ([[extract_jsonld]]),
 /// and computes exact + SimHash fingerprints and Flesch readability in a single pass.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Anchor or image hyperlink extracted from an HTML document.
 @derive(std.Eq, std.Show, std.Json)

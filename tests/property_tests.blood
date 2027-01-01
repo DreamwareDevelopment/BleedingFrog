@@ -1,6 +1,6 @@
 /// Property-based tests (`pkg/verify` with shrinking) and `@budget(max_heap_allocs: 0)`
-/// allocation proofs over core Bleeding Frog invariants.
-namespace bleedingfrog
+/// allocation proofs over core bloodcrawler invariants.
+namespace bloodcrawler
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn zero_alloc_hamming_and_score(a: u64, b: u64, score: i64) -> (u64, i64) {

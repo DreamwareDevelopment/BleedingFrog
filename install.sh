@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="DreamwareDevelopment/BleedingFrog"
+REPO="DreamwareDevelopment/bloodcrawler"
 PREFIX="${PREFIX:-$HOME/.local}"
 BLOOD_BIN="${BLOOD_BIN:-}"
 VERSION="${VERSION:-latest}"
@@ -11,7 +11,7 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Installs the 'bleedingfrog' binary into <prefix>/bin (default: ~/.local/bin).
+Installs the 'bloodcrawler' binary into <prefix>/bin (default: ~/.local/bin).
 When run standalone outside a source checkout, downloads the SHA-256 verified
 prebuilt release archive for your platform (macOS arm64, Linux x86_64, Linux arm64).
 When run from a local source checkout, builds from source with Blood 0.0.28+.
@@ -109,24 +109,24 @@ install_from_source() {
   fi
 
   cd "$src_dir"
-  echo "Checking Bleeding Frog with $("$BLOOD_BIN" --version)..."
+  echo "Checking bloodcrawler with $("$BLOOD_BIN" --version)..."
   "$BLOOD_BIN" check
   "$BLOOD_BIN" lint
   "$BLOOD_BIN" lint --dead \
-    --entry bleedingfrog.main \
-    --entry bleedingfrog.bench_html_extract \
-    --entry bleedingfrog.bench_html_css_selectors \
-    --entry bleedingfrog.bench_simhash64 \
-    --entry bleedingfrog.bench_url_normalize \
-    --entry bleedingfrog.bench_robots_match \
-    --entry bleedingfrog.bench_url_fingerprint_128 \
-    --entry bleedingfrog.bench_csr_pagerank
+    --entry bloodcrawler.main \
+    --entry bloodcrawler.bench_html_extract \
+    --entry bloodcrawler.bench_html_css_selectors \
+    --entry bloodcrawler.bench_simhash64 \
+    --entry bloodcrawler.bench_url_normalize \
+    --entry bloodcrawler.bench_robots_match \
+    --entry bloodcrawler.bench_url_fingerprint_128 \
+    --entry bloodcrawler.bench_csr_pagerank
 
   echo "Building release binary..."
-  "$BLOOD_BIN" build --release bleedingfrog.main -o bleedingfrog
+  "$BLOOD_BIN" build --release bloodcrawler.main -o bloodcrawler
 
   mkdir -p "$PREFIX/bin"
-  install -m 0755 bleedingfrog "$PREFIX/bin/bleedingfrog"
+  install -m 0755 bloodcrawler "$PREFIX/bin/bloodcrawler"
 }
 
 install_from_release() {
@@ -149,13 +149,13 @@ install_from_release() {
     fi
   fi
   ver="${tag#v}"
-  archive="bleedingfrog-${ver}-${target}.tar.gz"
+  archive="bloodcrawler-${ver}-${target}.tar.gz"
   base_url="https://github.com/${REPO}/releases/download/${tag}"
 
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
 
-  echo "Downloading Bleeding Frog ${tag} (${target})..."
+  echo "Downloading bloodcrawler ${tag} (${target})..."
   curl -fsSL "${base_url}/${archive}" -o "${tmp}/${archive}"
   curl -fsSL "${base_url}/${archive}.sha256" -o "${tmp}/${archive}.sha256"
 
@@ -168,16 +168,16 @@ install_from_release() {
   echo "SHA-256 verified: ${archive}"
 
   tar -xzf "${tmp}/${archive}" -C "$tmp"
-  if [ ! -f "${tmp}/bleedingfrog" ]; then
-    echo "error: expected 'bleedingfrog' executable inside ${archive}." >&2
+  if [ ! -f "${tmp}/bloodcrawler" ]; then
+    echo "error: expected 'bloodcrawler' executable inside ${archive}." >&2
     exit 1
   fi
 
   mkdir -p "$PREFIX/bin"
-  install -m 0755 "${tmp}/bleedingfrog" "$PREFIX/bin/bleedingfrog"
+  install -m 0755 "${tmp}/bloodcrawler" "$PREFIX/bin/bloodcrawler"
 }
 
-# Detect whether invoked directly from a local Bleeding Frog source checkout
+# Detect whether invoked directly from a local bloodcrawler source checkout
 SCRIPT_DIR=""
 if [ -f "$0" ]; then
   SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -189,7 +189,7 @@ if [ "$MODE" = "source" ]; then
   elif [ -f "./package.blood" ]; then
     install_from_source "$(pwd)"
   else
-    echo "error: --from-source requires running inside a Bleeding Frog checkout." >&2
+    echo "error: --from-source requires running inside a bloodcrawler checkout." >&2
     exit 1
   fi
 elif [ "$MODE" = "binary" ]; then
@@ -203,11 +203,11 @@ else
 fi
 
 echo ""
-echo "Installed: $PREFIX/bin/bleedingfrog ($("$PREFIX/bin/bleedingfrog" version))"
+echo "Installed: $PREFIX/bin/bloodcrawler ($("$PREFIX/bin/bloodcrawler" version))"
 echo ""
 echo "Quick start:"
-echo "  bleedingfrog crawl https://example.com -o site.db"
-echo "  bleedingfrog score site.db"
-echo "  bleedingfrog triage site.db"
-echo "  bleedingfrog report site.db -o audit.md"
-echo "  bleedingfrog mcp   # stdio MCP server (12 tools, confined to CWD by default)"
+echo "  bloodcrawler crawl https://example.com -o site.db"
+echo "  bloodcrawler score site.db"
+echo "  bloodcrawler triage site.db"
+echo "  bloodcrawler report site.db -o audit.md"
+echo "  bloodcrawler mcp   # stdio MCP server (12 tools, confined to CWD by default)"

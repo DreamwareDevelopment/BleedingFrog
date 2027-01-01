@@ -62,7 +62,7 @@ jobs:
           if ! gh release view "${REL_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "${REL_TAG}" \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "Bleeding Frog ${REL_TAG}" \
+              --title "bloodcrawler ${REL_TAG}" \
               --generate-notes
           fi
 
@@ -108,19 +108,19 @@ jobs:
           blood check
           blood lint
           blood test --release
-          blood build --release bleedingfrog.main -o bleedingfrog
-          ./bleedingfrog version
-          ./bleedingfrog help > /dev/null
+          blood build --release bloodcrawler.main -o bloodcrawler
+          ./bloodcrawler version
+          ./bloodcrawler help > /dev/null
 
       - name: Package tarball & checksum
         id: pkg
         run: |
           set -euo pipefail
           mkdir -p dist/stage
-          install -m 0755 bleedingfrog dist/stage/bleedingfrog
+          install -m 0755 bloodcrawler dist/stage/bloodcrawler
           cp LICENSE README.md SKILL.md dist/stage/
-          archive="bleedingfrog-${REL_VERSION}-linux-x86_64.tar.gz"
-          tar -C dist/stage -czf "dist/${archive}" bleedingfrog LICENSE README.md SKILL.md
+          archive="bloodcrawler-${REL_VERSION}-linux-x86_64.tar.gz"
+          tar -C dist/stage -czf "dist/${archive}" bloodcrawler LICENSE README.md SKILL.md
           (cd dist && sha256sum "${archive}" > "${archive}.sha256")
           digest="$(cut -d ' ' -f 1 "dist/${archive}.sha256")"
           echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
@@ -129,12 +129,12 @@ jobs:
       - name: Generate SLSA build provenance attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/bleedingfrog-${{ needs.prepare-release.outputs.version }}-linux-x86_64.tar.gz
+          subject-path: dist/bloodcrawler-${{ needs.prepare-release.outputs.version }}-linux-x86_64.tar.gz
 
       - name: Upload Linux x86_64 asset to GitHub Release
         run: |
           set -euo pipefail
-          archive="bleedingfrog-${REL_VERSION}-linux-x86_64.tar.gz"
+          archive="bloodcrawler-${REL_VERSION}-linux-x86_64.tar.gz"
           gh release upload "${REL_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
             "dist/${archive}" \
@@ -183,19 +183,19 @@ jobs:
           blood check
           blood lint
           blood test --release
-          blood build --release bleedingfrog.main -o bleedingfrog
-          ./bleedingfrog version
-          ./bleedingfrog help > /dev/null
+          blood build --release bloodcrawler.main -o bloodcrawler
+          ./bloodcrawler version
+          ./bloodcrawler help > /dev/null
 
       - name: Package arm64 tarball & checksum
         id: pkg
         run: |
           set -euo pipefail
           mkdir -p dist/stage
-          install -m 0755 bleedingfrog dist/stage/bleedingfrog
+          install -m 0755 bloodcrawler dist/stage/bloodcrawler
           cp LICENSE README.md SKILL.md dist/stage/
-          archive="bleedingfrog-${REL_VERSION}-linux-arm64.tar.gz"
-          tar -C dist/stage -czf "dist/${archive}" bleedingfrog LICENSE README.md SKILL.md
+          archive="bloodcrawler-${REL_VERSION}-linux-arm64.tar.gz"
+          tar -C dist/stage -czf "dist/${archive}" bloodcrawler LICENSE README.md SKILL.md
           (cd dist && sha256sum "${archive}" > "${archive}.sha256")
           digest="$(cut -d ' ' -f 1 "dist/${archive}.sha256")"
           echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
@@ -204,12 +204,12 @@ jobs:
       - name: Generate SLSA build provenance attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/bleedingfrog-${{ needs.prepare-release.outputs.version }}-linux-arm64.tar.gz
+          subject-path: dist/bloodcrawler-${{ needs.prepare-release.outputs.version }}-linux-arm64.tar.gz
 
       - name: Upload Linux arm64 asset to GitHub Release
         run: |
           set -euo pipefail
-          archive="bleedingfrog-${REL_VERSION}-linux-arm64.tar.gz"
+          archive="bloodcrawler-${REL_VERSION}-linux-arm64.tar.gz"
           gh release upload "${REL_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
             "dist/${archive}" \
@@ -263,19 +263,19 @@ jobs:
           blood check
           blood lint
           blood test --release
-          blood build --release bleedingfrog.main -o bleedingfrog
-          ./bleedingfrog version
-          ./bleedingfrog help > /dev/null
+          blood build --release bloodcrawler.main -o bloodcrawler
+          ./bloodcrawler version
+          ./bloodcrawler help > /dev/null
 
       - name: Package macOS arm64 tarball & checksum
         id: pkg
         run: |
           set -euo pipefail
           mkdir -p dist/stage
-          install -m 0755 bleedingfrog dist/stage/bleedingfrog
+          install -m 0755 bloodcrawler dist/stage/bloodcrawler
           cp LICENSE README.md SKILL.md dist/stage/
-          archive="bleedingfrog-${REL_VERSION}-macos-arm64.tar.gz"
-          COPYFILE_DISABLE=1 tar -C dist/stage -czf "dist/${archive}" bleedingfrog LICENSE README.md SKILL.md
+          archive="bloodcrawler-${REL_VERSION}-macos-arm64.tar.gz"
+          COPYFILE_DISABLE=1 tar -C dist/stage -czf "dist/${archive}" bloodcrawler LICENSE README.md SKILL.md
           (cd dist && shasum -a 256 "${archive}" > "${archive}.sha256")
           digest="$(cut -d ' ' -f 1 "dist/${archive}.sha256")"
           echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
@@ -284,12 +284,12 @@ jobs:
       - name: Generate SLSA build provenance attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/bleedingfrog-${{ needs.prepare-release.outputs.version }}-macos-arm64.tar.gz
+          subject-path: dist/bloodcrawler-${{ needs.prepare-release.outputs.version }}-macos-arm64.tar.gz
 
       - name: Upload macOS arm64 asset to GitHub Release
         run: |
           set -euo pipefail
-          archive="bleedingfrog-${REL_VERSION}-macos-arm64.tar.gz"
+          archive="bloodcrawler-${REL_VERSION}-macos-arm64.tar.gz"
           gh release upload "${REL_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
             "dist/${archive}" \
@@ -334,7 +334,7 @@ jobs:
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: homebrew-tap
 
-      - name: Update & push Formula/bleedingfrog.rb
+      - name: Update & push Formula/bloodcrawler.rb
         if: steps.auth.outputs.configured == 'true'
         working-directory: homebrew-tap
         run: |
@@ -346,52 +346,52 @@ jobs:
             fi
           done
 
-          cat > Formula/bleedingfrog.rb <<EOF
-          class Bleedingfrog < Formula
+          cat > Formula/bloodcrawler.rb <<EOF
+          class Bloodcrawler < Formula
             desc "Headless site crawler, SEO/GEO/CWV auditor, and MCP server written in Blood"
-            homepage "https://github.com/DreamwareDevelopment/BleedingFrog"
+            homepage "https://github.com/DreamwareDevelopment/bloodcrawler"
             version "${REL_VERSION}"
             license "MIT"
 
             on_macos do
               on_arm do
-                url "https://github.com/DreamwareDevelopment/BleedingFrog/releases/download/${REL_TAG}/bleedingfrog-${REL_VERSION}-macos-arm64.tar.gz"
+                url "https://github.com/DreamwareDevelopment/bloodcrawler/releases/download/${REL_TAG}/bloodcrawler-${REL_VERSION}-macos-arm64.tar.gz"
                 sha256 "${SHA_MACOS_ARM64}"
               end
             end
 
             on_linux do
               on_intel do
-                url "https://github.com/DreamwareDevelopment/BleedingFrog/releases/download/${REL_TAG}/bleedingfrog-${REL_VERSION}-linux-x86_64.tar.gz"
+                url "https://github.com/DreamwareDevelopment/bloodcrawler/releases/download/${REL_TAG}/bloodcrawler-${REL_VERSION}-linux-x86_64.tar.gz"
                 sha256 "${SHA_LINUX_X86_64}"
               end
 
               on_arm do
-                url "https://github.com/DreamwareDevelopment/BleedingFrog/releases/download/${REL_TAG}/bleedingfrog-${REL_VERSION}-linux-arm64.tar.gz"
+                url "https://github.com/DreamwareDevelopment/bloodcrawler/releases/download/${REL_TAG}/bloodcrawler-${REL_VERSION}-linux-arm64.tar.gz"
                 sha256 "${SHA_LINUX_ARM64}"
               end
             end
 
             def install
-              bin.install "bleedingfrog"
+              bin.install "bloodcrawler"
               doc.install "README.md", "SKILL.md", "LICENSE"
             end
 
             test do
-              assert_match "bleedingfrog #{version}", shell_output("#{bin}/bleedingfrog version")
+              assert_match "bloodcrawler #{version}", shell_output("#{bin}/bloodcrawler version")
             end
           end
           EOF
 
-          ruby -c Formula/bleedingfrog.rb
+          ruby -c Formula/bloodcrawler.rb
 
-          if git diff --quiet Formula/bleedingfrog.rb; then
-            echo "Formula/bleedingfrog.rb is already up to date for ${REL_TAG}."
+          if git diff --quiet Formula/bloodcrawler.rb; then
+            echo "Formula/bloodcrawler.rb is already up to date for ${REL_TAG}."
             exit 0
           fi
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/bleedingfrog.rb
-          git commit -m "bleedingfrog ${REL_VERSION}"
+          git add Formula/bloodcrawler.rb
+          git commit -m "bloodcrawler ${REL_VERSION}"
           git push origin main

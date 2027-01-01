@@ -4,7 +4,7 @@
 /// `blood-browser` runs in `--browser-fallback`, `--js`, `--vitals`, or `--diff-js` modes:
 /// every target host is resolved ONCE via `std.sys.Dns`, vetted against RFC 6890 / IPv6 ULA /
 /// loopback / optional `--same-site-only` rules, and dialed directly by vetted IP literal.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Security policy enforced by the ephemeral loopback IP-pinning proxy.
 @derive(std.Eq, std.Show)

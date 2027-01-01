@@ -1,6 +1,6 @@
 /// RFC 6265 cookie jar loading/saving (`http.CookieJar`), Basic/Bearer authentication headers,
 /// and pre-crawl authenticated session login (`--login-url` / `--login-body`).
-namespace bleedingfrog
+namespace bloodcrawler
 
 priv const B64_ALPHABET: [u8; 64] = [
     'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',

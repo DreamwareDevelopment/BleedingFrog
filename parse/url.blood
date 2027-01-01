@@ -1,5 +1,5 @@
 /// WHATWG URL normalization, query-stripping, crawl-scope checks, and URL template clustering helpers.
-namespace bleedingfrog
+namespace bloodcrawler
 
 @derive(Copy, std.Eq, std.Show)
 pub enum QueryStripMode {

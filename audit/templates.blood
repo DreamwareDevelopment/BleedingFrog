@@ -1,6 +1,6 @@
 /// Automatic URL template inference ([[cluster_url_templates]]) and concrete remediation catalog
 /// ([[issue_recommendation]]) shared by triage, SARIF 2.1.0, and Markdown reports.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Infer structural URL templates from a raw slice of URLs via per-prefix sibling cardinality.
 pub fn infer_url_templates_from_urls(urls: [str]) -> Vec<str> {
@@ -121,7 +121,7 @@ pub fn issue_recommendation(code: str, scope: str, count: i64) -> str {
     } else if code == "content.near_duplicate" {
         "Differentiate near-duplicate pages in '$scope' or canonicalize variants."
     } else if code == "graph.orphan_page" {
-        "Add contextual internal links to orphan pages in '$scope' (see `bleedingfrog link-ops`)."
+        "Add contextual internal links to orphan pages in '$scope' (see `bloodcrawler link-ops`)."
     } else if code == "graph.deep_page" {
         "Surface deep pages (> 4 clicks) in '$scope' via hub pages, breadcrumbs, or category links."
     } else if code == "graph.broken_external_link" {
@@ -145,7 +145,7 @@ pub fn issue_recommendation(code: str, scope: str, count: i64) -> str {
     } else if code == "geo.ai_bot_blocked" || code == "geo.page_ai_blocked" {
         "Review robots.txt Disallow rules blocking AI search crawlers (GPTBot/OAI-SearchBot/ClaudeBot/PerplexityBot)."
     } else if code == "geo.missing_llms_txt" {
-        "Publish /llms.txt at site root (generate a starter draft with `bleedingfrog llms-txt <DB>`)."
+        "Publish /llms.txt at site root (generate a starter draft with `bloodcrawler llms-txt <DB>`)."
     } else if code == "geo.llms_txt_broken_link" {
         "Fix or remove dead link '$scope' referenced in /llms.txt."
     } else if code == "geo.js_only_content" {

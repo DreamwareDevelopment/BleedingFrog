@@ -1,21 +1,21 @@
 {
   "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.2.0.schema.json",
   "specVersion": "1.2.0",
-  "name": "Bleeding Frog",
-  "version": "0.1.1",
+  "name": "bloodcrawler",
+  "version": "0.2.0",
   "kind": "cli-tool",
   "summary": "Headless site crawler, 58-rule SEO, GEO, security, performance and CWV auditor, link-graph triage engine, and 12-tool stdio MCP server written in Blood.",
-  "url": "https://github.com/DreamwareDevelopment/BleedingFrog",
+  "url": "https://github.com/DreamwareDevelopment/bloodcrawler",
   "repository": {
     "type": "git",
-    "url": "https://github.com/DreamwareDevelopment/BleedingFrog"
+    "url": "https://github.com/DreamwareDevelopment/bloodcrawler"
   },
-  "documentation": "https://github.com/DreamwareDevelopment/BleedingFrog/blob/main/SKILL.md",
+  "documentation": "https://github.com/DreamwareDevelopment/bloodcrawler/blob/main/SKILL.md",
   "license": "MIT",
   "screenshots": [
     {
-      "url": "https://github.com/DreamwareDevelopment/BleedingFrog/releases/download/v0.1.0/bleedingfrog-hero.png",
-      "alt": "Bleeding Frog headless site intelligence engine hero graphic showing CLI, SQLite snapshots, and MCP server capabilities."
+      "url": "https://github.com/DreamwareDevelopment/bloodcrawler/releases/download/v0.2.0/bloodcrawler-hero.png",
+      "alt": "bloodcrawler headless site intelligence engine hero graphic showing directed link-graph emblem and CLI capabilities."
     }
   ],
   "blood": {
@@ -51,48 +51,47 @@
     "commands": [
       {
         "label": "Install via Homebrew",
-        "command": "brew install DreamwareDevelopment/tap/bleedingfrog"
+        "command": "brew install DreamwareDevelopment/tap/bloodcrawler"
       },
       {
         "label": "Crawl a site into SQLite",
-        "command": "bleedingfrog crawl https://example.com -o site.db"
+        "command": "bloodcrawler crawl https://example.com -o site.db"
       },
       {
         "label": "Run PageRank root-cause triage",
-        "command": "bleedingfrog triage site.db"
+        "command": "bloodcrawler triage site.db"
       },
       {
         "label": "Start confined stdio MCP server",
-        "command": "bleedingfrog mcp --mcp-root ./crawls"
+        "command": "bloodcrawler mcp --mcp-root ./crawls"
       }
     ]
   },
   "safety": {
     "notes": [
       "Blood 0.0.28 pkg/http and pkg/tls (tls.Unaudited) are pre-alpha, unaudited, and TLS 1.3-only; intended for public sites, staging previews, and authorized read-only audits.",
-      "Blocks RFC 6890 private IPs and cleartext http:// URLs by default, uses an IP-pinned loopback proxy for blood-browser fallbacks, and confines MCP file access to --mcp-root.",
-      "Not affiliated with Screaming Frog Ltd."
+      "Blocks RFC 6890 private IPs and cleartext http:// URLs by default, uses an IP-pinned loopback proxy for blood-browser fallbacks, and confines MCP file access to --mcp-root."
     ]
   },
   "links": [
     {
       "label": "GitHub Releases",
-      "url": "https://github.com/DreamwareDevelopment/BleedingFrog/releases",
+      "url": "https://github.com/DreamwareDevelopment/bloodcrawler/releases",
       "kind": "release"
     },
     {
       "label": "Agent Skill (SKILL.md)",
-      "url": "https://github.com/DreamwareDevelopment/BleedingFrog/blob/main/SKILL.md",
+      "url": "https://github.com/DreamwareDevelopment/bloodcrawler/blob/main/SKILL.md",
       "kind": "documentation"
     },
     {
       "label": "Security Policy",
-      "url": "https://github.com/DreamwareDevelopment/BleedingFrog/blob/main/SECURITY.md",
+      "url": "https://github.com/DreamwareDevelopment/bloodcrawler/blob/main/SECURITY.md",
       "kind": "documentation"
     },
     {
       "label": "Changelog",
-      "url": "https://github.com/DreamwareDevelopment/BleedingFrog/blob/main/CHANGELOG.md",
+      "url": "https://github.com/DreamwareDevelopment/bloodcrawler/blob/main/CHANGELOG.md",
       "kind": "documentation"
     }
   ],

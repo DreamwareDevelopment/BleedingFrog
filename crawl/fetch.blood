@@ -1,6 +1,6 @@
 /// Hop-by-hop HTTP fetcher with `pkg/schedule` exponential retry driver (honoring `Retry-After`),
 /// redirect loop detection, security header capture, and [[Browser]] effect handoff.
-namespace bleedingfrog
+namespace bloodcrawler
 
 priv struct LandedFetch {
     orig_url: str

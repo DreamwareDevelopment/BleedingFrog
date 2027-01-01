@@ -1,5 +1,5 @@
 /// Root-Cause Triage Engine: collapses raw findings into PageRank x blast-radius ranked fix clusters.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Ranked engineering fix cluster emitted by [[compute_triage_report]].
 @derive(std.Eq, std.Show, std.Json)

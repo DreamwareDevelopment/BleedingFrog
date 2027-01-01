@@ -1,6 +1,6 @@
 /// CLI Site Intelligence & Artifact Generator subcommands (`triage`, `score`, `report`,
 /// `link-ops`, `sitemap`, `llms-txt`).
-namespace bleedingfrog
+namespace bloodcrawler
 
 priv fn cmd_triage(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let db_path = ""
@@ -30,7 +30,7 @@ priv fn cmd_triage(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } 
         }
     }
     if db_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog triage <DB> [--top N] [--json]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler triage <DB> [--top N] [--json]")
         return ExitCode.Usage
     }
 
@@ -73,7 +73,7 @@ priv fn cmd_score(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } f
         }
     }
     if db_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog score <DB> [--json]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler score <DB> [--json]")
         return ExitCode.Usage
     }
 
@@ -129,7 +129,7 @@ priv fn cmd_report(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio } 
         }
     }
     if db_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog report <DB> [-o FILE.md] [--no-page-text]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler report <DB> [-o FILE.md] [--no-page-text]")
         return ExitCode.Usage
     }
     let md = generate_markdown_report(db_path, no_page_text) catch {
@@ -165,7 +165,7 @@ priv fn cmd_link_ops(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio 
         }
     }
     if db_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog link-ops <DB> [--limit N] [--json]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler link-ops <DB> [--limit N] [--json]")
         return ExitCode.Usage
     }
     let rep = compute_link_opportunities(db_path, limit) catch {
@@ -204,7 +204,7 @@ priv fn cmd_sitemap(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio }
         }
     }
     if db_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog sitemap <DB> [-o sitemap.xml]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler sitemap <DB> [-o sitemap.xml]")
         return ExitCode.Usage
     }
     let xml_out = generate_sitemap_xml(db_path) catch {
@@ -234,7 +234,7 @@ priv fn cmd_llms_txt(args: [str]) -> ExitCode needs { std.sys.Fs, std.sys.Stdio 
         }
     }
     if db_path.is_empty() {
-        std.sys.Stdio.eprintln("usage: bleedingfrog llms-txt <DB> [-o llms.txt]")
+        std.sys.Stdio.eprintln("usage: bloodcrawler llms-txt <DB> [-o llms.txt]")
         return ExitCode.Usage
     }
     let md = generate_llms_txt(db_path) catch {

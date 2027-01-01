@@ -5,7 +5,7 @@
 /// Resolving the `blood-browser` executable path once on the main thread via [[resolve_browser_bin]]
 /// keeps `std.sys.Env` and `std.sys.Fs` out of parallel worker closures so [[Browser]] satisfies
 /// Blood's `shareable service` concurrency proof.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Local lab Web Vitals extracted from `blood-browser render --timings` + `PerformanceObserver`.
 @derive(std.Eq, std.Show)

@@ -1,7 +1,7 @@
-/// Deterministic tests for Bleeding Frog's Site Intelligence Engine:
+/// Deterministic tests for bloodcrawler's Site Intelligence Engine:
 /// URL template clustering, PageRank-weighted root-cause triage, 5-axis scorecard,
 /// internal link-ops recommender, XML sitemap & llms.txt generators, graph analytics, and Markdown+Mermaid reports.
-namespace bleedingfrog
+namespace bloodcrawler
 
 test "intel: automatic URL template clustering collapses slugs, IDs, dates, and preserves root version" {
     provide { std.sys.Host, std.tasks.PoolTasks, Browser.Unavailable } {
@@ -237,7 +237,7 @@ test "intel: executive Markdown + Mermaid report includes scorecard, flowchart, 
             save_crawl_snapshot(db_path, true, snap)?
 
             let md = generate_markdown_report(db_path, true)?
-            assert md.contains("# Bleeding Frog Site Intelligence Report")
+            assert md.contains("# bloodcrawler Site Intelligence Report")
             assert md.contains("```mermaid\nflowchart LR")
             assert md.contains("## 4. Ranked Root-Cause Fix Plan (Triage)")
             assert md.contains("## 5. AI Crawler Access Matrix")

@@ -1,12 +1,12 @@
 /// Shared CLI parsing helpers, output writers, severity counter, and usage help text.
-namespace bleedingfrog
+namespace bloodcrawler
 
 priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("""
-Bleeding Frog v${TOOL_VERSION} — headless site intelligence engine, SEO+GEO auditor & graph crawler in Blood.
+bloodcrawler v${TOOL_VERSION} — headless site intelligence engine, SEO+GEO auditor & graph crawler in Blood.
 
 USAGE:
-  bleedingfrog <COMMAND> [OPTIONS]
+  bloodcrawler <COMMAND> [OPTIONS]
 
 COMMANDS:
   crawl [URL]             Crawl a site, URL list, or --resume snapshot into streaming SQLite (.db)
@@ -46,12 +46,12 @@ CRAWL OPTIONS:
   -b, --cookie <Name=Val>    Seed RFC 6265 cookie into shared CookieJar (repeatable)
   --cookie-file <PATH>       Load cookies (Netscape cookies.txt, JSON, or name=value lines)
   --cookie-jar <PATH>        Read & persist updated session cookies as JSON
-  --bearer <TOKEN>           Attach origin-scoped Authorization: Bearer (env: BLEEDINGFROG_BEARER_TOKEN)
-  --basic-auth <USER:PASS>   Attach origin-scoped Authorization: Basic (env: BLEEDINGFROG_BASIC_AUTH)
+  --bearer <TOKEN>           Attach origin-scoped Authorization: Bearer (env: BLOODCRAWLER_BEARER_TOKEN)
+  --basic-auth <USER:PASS>   Attach origin-scoped Authorization: Basic (env: BLOODCRAWLER_BASIC_AUTH)
   --login-url <URL>          Pre-crawl authenticated POST endpoint (captures Set-Cookie into jar)
   --login-body <BODY>        POST payload for --login-url
   --login-content-type <CT>  Content-Type for --login-url (default: application/x-www-form-urlencoded)
-  --proxy <URL>              HTTP, HTTPS, or SOCKS5 proxy (fail-closed; env: BLEEDINGFROG_PROXY)
+  --proxy <URL>              HTTP, HTTPS, or SOCKS5 proxy (fail-closed; env: BLOODCRAWLER_PROXY)
   --no-proxy <HOSTS>         Comma-separated hosts/suffixes bypassing --proxy
   --subdomains               Include sibling subdomains of the seed host
   --include <REGEX>          Only crawl URLs matching at least one include regex (repeatable)
@@ -80,7 +80,7 @@ CRAWL OPTIONS:
   --json                     Emit JSON summary to stdout
   --no-page-text             Redact untrusted third-party page prose from outputs
 
-ENRICH OPTIONS (`bleedingfrog enrich <DB>`):
+ENRICH OPTIONS (`bloodcrawler enrich <DB>`):
   --psi                      Fetch Google PageSpeed Insights v5 & CrUX field LCP/INP/CLS for top PageRank pages
   --psi-key <KEY>            Optional PSI API key (fallback: PSI_API_KEY env)
   --psi-strategy <MODE>      mobile (default) | desktop
@@ -97,7 +97,7 @@ ENRICH OPTIONS (`bleedingfrog enrich <DB>`):
   --days <N>                 Lookback window for GSC/GA4 APIs (default: 28, max: 3650)
   --json                     Emit JSON EnrichSummary to stdout
 
-MCP OPTIONS (`bleedingfrog mcp [OPTIONS]`):
+MCP OPTIONS (`bloodcrawler mcp [OPTIONS]`):
   --mcp-root <DIR>           Confine all MCP file paths to DIR (default: current directory)
   --allow-browser            Permit blood-browser modes (use_js, collect_vitals, diff_js, browser_fallback)
   --allow-http               Permit cleartext http:// URLs in MCP tool calls

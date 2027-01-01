@@ -1,6 +1,6 @@
 /// Database-backed post-crawl samplers for streaming WAL snapshots:
 /// `--vitals` lab Web Vitals sampling, `--diff-js` SSR-vs-CSR sampling, and `/llms.txt` link probes.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Sample top-inbound HTML pages from a streamed DB through [[Browser]] to record [[LabVitalsRecord]].
 pub fn run_vitals_sample_on_db(

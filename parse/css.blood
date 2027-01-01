@@ -2,7 +2,7 @@
 ///
 /// Supports tag, `.class`, `#id`, `[attr]`, `[attr=val]`, `>` direct-child combinator,
 /// descendant combinators, and `::attr(name)` attribute extraction with zero DOM tree allocation.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// User-configured CSS selector extraction rule (`--select name=selector`).
 @derive(std.Eq, std.Show, std.Json)

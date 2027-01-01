@@ -1,9 +1,9 @@
-/// Optional post-crawl enrichment engine (`bleedingfrog enrich <DB>`):
+/// Optional post-crawl enrichment engine (`bloodcrawler enrich <DB>`):
 /// joins Google PageSpeed Insights v5 / CrUX field CWV, Google Search Console (API or CSV),
 /// Google Analytics 4 (API or CSV), and Ahrefs (API or CSV) into `page_enrichments`,
 /// emits Core Web Vitals issues (`cwv.poor_lcp`, `cwv.poor_inp`, `cwv.poor_cls`), and
 /// powers traffic/backlink-weighted root-cause triage.
-namespace bleedingfrog
+namespace bloodcrawler
 
 /// Configuration controlling which enrichment sources run against a crawl database.
 pub struct EnrichConfig {
@@ -33,7 +33,7 @@ pub fn apply_enrich_env_defaults(mut config: EnrichConfig) needs { std.sys.Env }
     if config.ahrefs_token is .None { config.ahrefs_token = std.sys.Env.var("AHREFS_API_KEY") }
 }
 
-/// Summary returned by [[enrich_crawl_db]] and `bleedingfrog_enrich`.
+/// Summary returned by [[enrich_crawl_db]] and `bloodcrawler_enrich`.
 @derive(std.Eq, std.Show, std.Json)
 pub struct EnrichSummary {
     pub db_path: str
